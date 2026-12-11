@@ -1,0 +1,240 @@
+{
+  "prepared_on": "2026-12-11",
+  "status": "source_inspected_runtime_unverified",
+  "model": {
+    "id": "linear-moe-hub/Gated-Deltanet-340M",
+    "revision": "c83bdada453cde56932f37be71338df22ca29b7d",
+    "declared_license": "Apache-2.0",
+    "parameters": 399531296,
+    "weight_tensor_dtype": "BF16",
+    "calculated_weight_tensor_bytes": 799062592,
+    "max_initial_context_tokens": 2048,
+    "weights_downloaded": false,
+    "runtime_loading_verified": false,
+    "card_url": "https://huggingface.co/linear-moe-hub/Gated-Deltanet-340M/blob/c83bdada453cde56932f37be71338df22ca29b7d/README.md"
+  },
+  "backend": {
+    "repository": "https://github.com/fla-org/flash-linear-attention",
+    "revision": "fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5",
+    "source_license": "MIT",
+    "python_constraint": ">=3.10",
+    "transformers_constraint": ">=5.6.2,<6",
+    "cuda_extra_torch_constraint": ">=2.7.0",
+    "cuda_extra_triton_constraint": ">=3.3",
+    "exact_dependency_lock": null,
+    "environment_verified": false
+  },
+  "calculated_state": {
+    "batch": 1,
+    "layers": 24,
+    "recurrent_shape_per_layer": [
+      1,
+      4,
+      256,
+      256
+    ],
+    "recurrent_dtype": "FP32",
+    "convolution_buffers_per_layer": 3,
+    "convolution_shape_per_buffer": [
+      1,
+      1024,
+      4
+    ],
+    "convolution_dtype_assumption": "BF16",
+    "tensor_bytes": 25755648,
+    "includes_allocator_and_activations": false
+  },
+  "baselines": [
+    {
+      "name": "Unwrite",
+      "paper": "https://arxiv.org/abs/2612.04321v1",
+      "code": "https://github.com/yihao-qiao/Unwrite",
+      "revision": "7690c408844eb132aae460dfd0c65280f2156b21",
+      "source_license": "MIT",
+      "runtime_reproduced": false
+    },
+    {
+      "name": "KVEraser",
+      "paper": "https://arxiv.org/abs/2606.17034v3",
+      "code": "https://github.com/Graph-COM/KVEraser",
+      "revision": "f6209d4d7a34a05c738d2ed9d005ee08808ddfdc",
+      "source_license": "Apache-2.0 text inspected",
+      "native_model": "Qwen/Qwen3-8B",
+      "applicability": "attention_track_only; recurrent_adaptation_not_a_reproduced_published_result",
+      "runtime_reproduced": false
+    },
+    {
+      "name": "PIE",
+      "paper": "https://arxiv.org/abs/2407.03157v2",
+      "code": "https://github.com/zhenyuhe00/PIE",
+      "revision": "b1cd08eb494c51905c6f34797458adf7f78289c6",
+      "source_license": "MIT",
+      "applicability": "attention_position_comparison; public_release_is_minimal_insertion_code",
+      "runtime_reproduced": false
+    },
+    {
+      "name": "Leyline",
+      "paper": "https://arxiv.org/abs/2606.01065v1",
+      "code": null,
+      "code_availability_verified": false,
+      "mode_names": [
+        "AMORTIZE",
+        "FORGET"
+      ],
+      "runtime_reproduced": false
+    }
+  ],
+  "unresolved_prior_art": [
+    {
+      "name": "Exact Undo",
+      "url": "https://openreview.net/forum?id=HnnGHnLbdU",
+      "inspection": "abstract_only; fulltext_HTTP403"
+    },
+    {
+      "name": "Cache Repair in Hybrid LLMs Has a History",
+      "url": "https://openreview.net/forum?id=WCJL6grPLU",
+      "inspection": "abstract_only; fulltext_HTTP403"
+    }
+  ],
+  "selected_inspected_file_hashes": [
+    {
+      "path": "LICENSE",
+      "bytes": 1096,
+      "sha256": "41a83c8187efc1e3ccc21909e806a9e52338e69448554d9754706c3d1cd610e7",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/LICENSE"
+    },
+    {
+      "path": "fla/layers/delta_net.py",
+      "bytes": 11715,
+      "sha256": "291154f46b567601aeea9be6d565336773f9fbc63cf70ca36e8865b518eabab4",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/layers/delta_net.py"
+    },
+    {
+      "path": "fla/layers/gated_deltanet.py",
+      "bytes": 15890,
+      "sha256": "6c0270ca32170687c547b599afedc64e56202a95a2b262f32b201b36acc5ca71",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/layers/gated_deltanet.py"
+    },
+    {
+      "path": "fla/layers/utils.py",
+      "bytes": 5544,
+      "sha256": "270ce66817967571c94b3916d2febd42d8805694704f4a938bef3816fb557e85",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/layers/utils.py"
+    },
+    {
+      "path": "fla/models/__init__.py",
+      "bytes": 7147,
+      "sha256": "ef4a4dbc5a7bcf504eed5bbe16b1ace67b8e3e7f668c37edb1ecba3e7507c2ca",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/models/__init__.py"
+    },
+    {
+      "path": "fla/models/cache_utils.py",
+      "bytes": 18841,
+      "sha256": "1b1ddb125b419876aca70f22fb3332cf68df34c414cb40d1e9239898c07d739d",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/models/cache_utils.py"
+    },
+    {
+      "path": "fla/models/delta_net/configuration_delta_net.py",
+      "bytes": 3533,
+      "sha256": "8cce1ea6262c1bb59049379c2dddd5eb54201dbd8bbf2532849b593971afdace",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/models/delta_net/configuration_delta_net.py"
+    },
+    {
+      "path": "fla/models/gated_deltanet/configuration_gated_deltanet.py",
+      "bytes": 3636,
+      "sha256": "15eb21d00428860928c73405f61e01d2b14bf20dc434e0aee64a350de9de678c",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/models/gated_deltanet/configuration_gated_deltanet.py"
+    },
+    {
+      "path": "fla/models/gated_deltanet/modeling_gated_deltanet.py",
+      "bytes": 11404,
+      "sha256": "7eff4d794fb056fc7d98ef57bce843b66e094907564398a4ff65e124cb68311e",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/models/gated_deltanet/modeling_gated_deltanet.py"
+    },
+    {
+      "path": "fla/models/generation_utils.py",
+      "bytes": 3476,
+      "sha256": "5028b49e3d52b94b27dedfaab674043e532f536e5a6141dc09122bce53c5ebaa",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/models/generation_utils.py"
+    },
+    {
+      "path": "fla/models/modeling_utils.py",
+      "bytes": 12600,
+      "sha256": "d14d9ae3899a6a4a2170a3fd1b0db384e3e5f4e5b6a06dbc6833d6de9a70414f",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/models/modeling_utils.py"
+    },
+    {
+      "path": "fla/modules/causal_conv1d/__init__.py",
+      "bytes": 1006,
+      "sha256": "a4a6acc0be7372923257d2769089c30e238b64d9e08b0b4efcb91eacb0e964bd",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/modules/causal_conv1d/__init__.py"
+    },
+    {
+      "path": "fla/modules/causal_conv1d/ops.py",
+      "bytes": 46456,
+      "sha256": "1f5eafef5b2fc0979e5833396b09e2ec6abb6fd2f55014ff62e847721b5ddacd",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/modules/causal_conv1d/ops.py"
+    },
+    {
+      "path": "fla/ops/common/chunk_delta_h.py",
+      "bytes": 32040,
+      "sha256": "a2fc1c557d26705e886a61b1fe23f83671d638256c23cd4f594bb2ec5ffe79a8",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/ops/common/chunk_delta_h.py"
+    },
+    {
+      "path": "fla/ops/gated_delta_rule/chunk.py",
+      "bytes": 19010,
+      "sha256": "ee3729738b44f651b39bba26e5684fce800c195811d82cef6d4af0fd4baa5bc1",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/ops/gated_delta_rule/chunk.py"
+    },
+    {
+      "path": "fla/ops/gated_delta_rule/chunk_fwd.py",
+      "bytes": 3363,
+      "sha256": "94609d9e42d22f8d88a2231ee042323b5f506563a27c83f618de5f6b1419a14e",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/ops/gated_delta_rule/chunk_fwd.py"
+    },
+    {
+      "path": "fla/ops/gated_delta_rule/fused_recurrent.py",
+      "bytes": 18427,
+      "sha256": "ece42394867dcffb0db3877bb4fcc3fece6f7a16cfa302ed184bd58fb8e25bfb",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/ops/gated_delta_rule/fused_recurrent.py"
+    },
+    {
+      "path": "hf/linear-moe-hub__Gated-Deltanet-340M/README.md",
+      "bytes": 352,
+      "sha256": "2d2f856c97d868bdea3159bc79f2211ca345fc4bafd770dc2371e03565228b2f",
+      "url": "https://huggingface.co/linear-moe-hub/Gated-Deltanet-340M/resolve/c83bdada453cde56932f37be71338df22ca29b7d/README.md"
+    },
+    {
+      "path": "hf/linear-moe-hub__Gated-Deltanet-340M/config.json",
+      "bytes": 752,
+      "sha256": "3998b15602d817966e3e7756042665fd37abc396115f3da5ecc733ddd3c37377",
+      "url": "https://huggingface.co/linear-moe-hub/Gated-Deltanet-340M/resolve/c83bdada453cde56932f37be71338df22ca29b7d/config.json"
+    },
+    {
+      "path": "hf/linear-moe-hub__Gated-Deltanet-340M/metadata.json",
+      "bytes": 1687,
+      "sha256": "4e144a4166ea89c97d2d4d18d315598123f2fcb290105ae6010a79fda55df8a9",
+      "url": "https://huggingface.co/api/models/linear-moe-hub/Gated-Deltanet-340M/revision/c83bdada453cde56932f37be71338df22ca29b7d"
+    },
+    {
+      "path": "hf/linear-moe-hub__Gated-Deltanet-340M/tokenizer_config.json",
+      "bytes": 1027,
+      "sha256": "cc3fdc5126e4d2e3a3934bc29779bf811c2eeefb60237017cddfd03acf9a7562",
+      "url": "https://huggingface.co/linear-moe-hub/Gated-Deltanet-340M/resolve/c83bdada453cde56932f37be71338df22ca29b7d/tokenizer_config.json"
+    },
+    {
+      "path": "pyproject.toml",
+      "bytes": 5124,
+      "sha256": "be12e6177674bbcc11fd407af05fb7c855caddf82baf0f37af8bd2f57c44affb",
+      "url": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/pyproject.toml"
+    }
+  ],
+  "verification_limits": [
+    "No model loaded or weights downloaded.",
+    "No dependency installation or package lock resolution.",
+    "Kernel source inspection does not verify gradients or execution on this GPU.",
+    "Hashes describe the inspected source snapshots, not model weight integrity.",
+    "Published baseline results were not independently reproduced."
+  ]
+}

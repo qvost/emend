@@ -1,0 +1,185 @@
+{
+  "format": "emend-study-draft-v1",
+  "status": "preparation_only_not_executable",
+  "prepared_on": "2026-12-11",
+  "execution": {
+    "source_inventory": "../docs/sources.json",
+    "source_inventory_sha256": "0ca50434feafbe40298057a232a0d3054ea70310bdf42716184441052f123714",
+    "selected_model": "model",
+    "selected_backend": "backend",
+    "resolved_environment_digest": null,
+    "tokenizer_artifact_digest": null,
+    "tokenizer_options_digest": null,
+    "numerical_tolerance_digest": null,
+    "source_execution_verified": false
+  },
+  "semantics": {
+    "reference": "replay_exact_retained_original_token_ids",
+    "source": "sealed_immutable_record_blocks",
+    "tokenization_policy": "piecewise-record-blocks-v1",
+    "bos": "one_in_immutable_prefix",
+    "separator_ownership": "inside_each_record",
+    "positions": "compacted_retained_sequence",
+    "edits": "cumulative_record_deletion_only",
+    "repair_anchor": "original_base_state",
+    "queries": "independent_fresh_complete_state_forks",
+    "answers": "revision_specific_interpreter_targets"
+  },
+  "initial_model_limits": {
+    "batch_size": 1,
+    "max_source_tokens": 1792,
+    "max_query_tokens": 128,
+    "max_answer_tokens": 128,
+    "max_total_consumed_tokens": 2048,
+    "padding": false,
+    "beam_search": false,
+    "packed_sequences": false
+  },
+  "representation_trial": {
+    "descriptor_policy": "factual-boundary-projections-v1",
+    "per_record_bytes_including_metadata": 4096,
+    "record_limit": 16,
+    "post_capture_text_access": false,
+    "counterfactual_forward_rows": false,
+    "original_state_access": true,
+    "descriptor_access": "all_ordered_original_records",
+    "candidate_ranks": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "convolution_correction": "dense_all_buffers",
+    "oracle_projection_ceiling_required": true,
+    "exact_projection_digest": null,
+    "parameter_budget": null
+  },
+  "exploratory_assay": {
+    "calibration_contexts": 8,
+    "evaluation_contexts": 24,
+    "records_per_context": [
+      8,
+      16
+    ],
+    "source_token_range": [
+      512,
+      1792
+    ],
+    "questions_per_revision": 2,
+    "edit_cases": [
+      "empty",
+      "A",
+      "B",
+      "union",
+      "A_then_B",
+      "B_then_A",
+      "repeat"
+    ],
+    "split_unit": "base_context"
+  },
+  "later_learned_pilot": {
+    "status": "conditional_on_all_earlier_gates",
+    "train_contexts": 512,
+    "calibration_contexts": 64,
+    "exploratory_test_contexts": 128,
+    "max_edit_plans_per_context": 4,
+    "train_cardinalities": [
+      1,
+      2
+    ],
+    "held_out_cardinality": 4,
+    "proposed_paired_seeds": [
+      17,
+      29,
+      43
+    ],
+    "teacher_storage": "bounded_stream",
+    "training_steps": null,
+    "optimizer_settings": null,
+    "memory_limits": null,
+    "trained_artifact": null
+  },
+  "required_comparisons": [
+    "unchanged_state",
+    "full_replay",
+    "checkpoint_replay_frontier",
+    "source_faithful_Unwrite_if_compatible",
+    "matched_additive",
+    "simple_pooled_set",
+    "proposed_joint"
+  ],
+  "checkpoint_record_spacings": [
+    null,
+    1,
+    2,
+    4,
+    8
+  ],
+  "workloads": [
+    "no_edit",
+    "one_edit",
+    "repeated_edits"
+  ],
+  "measurement": {
+    "boundary": "initial_read_through_final_answer",
+    "include": [
+      "factual_read",
+      "descriptor_capture",
+      "checkpoint_capture",
+      "validation",
+      "repair_attempts",
+      "fallback_replay",
+      "state_copies",
+      "transfers",
+      "question_prefill",
+      "answer_decode",
+      "failed_attempts"
+    ],
+    "separate": [
+      "startup",
+      "compilation",
+      "offline_teacher_and_scoring",
+      "training",
+      "tuning"
+    ],
+    "gpu_synchronization": true,
+    "paired_order": "alternate_or_randomize",
+    "statistical_cluster": "base_context",
+    "confirmatory_sample_size": null
+  },
+  "provisional_continuation_targets": {
+    "status": "not_achieved_not_yet_confirmatory",
+    "maximum_accuracy_drop_percentage_points": 2,
+    "minimum_repeated_workload_gpu_speedup_over_tuned_replay": 2,
+    "joint_must_beat": [
+      "matched_additive",
+      "simple_pooled_set"
+    ],
+    "margin_and_power": "freeze_after_exploratory_pilot_before_confirmatory_test"
+  },
+  "unresolved_before_execution": [
+    "Resource storage and memory decision.",
+    "Exact dependency lock and model load compatibility.",
+    "Tokenizer digests and numeric tolerances.",
+    "Frozen-model task calibration.",
+    "Descriptor projection digest, output ceiling and parameter budget.",
+    "Training configuration and calibrated fallback policy."
+  ],
+  "state_ownership": {
+    "owner": "one_private_runtime_per_treatment",
+    "adapter_access": "borrow_original_factual_observation_during_proposal_only",
+    "adapter_outputs": [
+      "replay_request",
+      "correction_values"
+    ],
+    "candidate_storage": "independent_until_validation_and_adoption",
+    "original_anchor": "retained_until_treatment_shutdown",
+    "repeated_deletion": "same_accepted_storage_without_proposal",
+    "question_cleanup": "release_complete_scratch_in_finally",
+    "partial_allocations": "tracked_by_treatment_backend_scope",
+    "cleanup_failure": "stop_treatment_preserve_actual_accepted_revision_and_attempt_teardown",
+    "contract": "../docs/ownership.md",
+    "runtime_verified": false
+  },
+  "preparation_status": "Architecture and research preparation only. No implementation, model execution, or training has been performed."
+}

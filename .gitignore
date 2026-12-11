@@ -1,0 +1,25 @@
+# Python environments and generated files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local configuration and review state
+.env
+.env.*
+!.env.example
+.plannotator/
+
+# Generated model and experiment artifacts
+.cache/
+artifacts/
+checkpoints/
+runs/

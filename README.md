@@ -1,0 +1,37 @@
+# Emend
+
+Editable LLM inference research by Shaligram Labs.
+
+Emend investigates whether a frozen recurrent LLM can revise its memory after interacting context deletions at lower total cost than replaying the retained context.
+
+The repository currently contains the research plan, proposed architecture, and Python interface sketches. The runtime is not implemented. Model compatibility, repair quality, and performance remain unverified.
+
+## Research question
+
+Can a joint repair operator use the original model state, compact record descriptors, and a cumulative deletion set to approximate the same model reading only the retained tokens?
+
+The proposed method captures descriptors during one factual read and predicts corrections to the complete recurrent state, including convolution buffers. Each edit starts from the original state. Independent question copies keep later queries from changing it.
+
+Compare the complete workload against tuned checkpoint replay, Unwrite, matched additive repair, and a simple pooled-set repair. Count descriptor capture, persistent storage, failed attempts, fallback replay, and questions. Multiple deletions and learned cache editing already have prior art. The proposed advantage still needs an experiment.
+
+## Preparation
+
+| Document | Contents |
+| --- | --- |
+| [Research brief](docs/research-brief.md) | Proposed method, scope, starting backend, and unresolved questions. |
+| [Architecture](docs/architecture.md) | Python modules, study runner, adapters, and state flow. |
+| [Ownership contract](docs/ownership.md) | One runtime per treatment, candidate acceptance, query copies, and cleanup. |
+| [Experiment plan](docs/experiment-plan.md) | Ordered implementation gates and stop conditions. |
+| [Evaluation protocol](docs/research/evaluation.md) | Retained-token oracle, data splits, baselines, cost, and statistics. |
+| [Prior art](docs/research/prior-art.md) | Existing work, overlap, and remaining novelty gaps. |
+| [Backend investigation](docs/research/model-backend.md) | Selected checkpoint, complete state, source constraints, and gradient paths. |
+| [Source inventory](docs/sources.json) | Pinned upstream revisions and inspection limits. |
+| [Interface sketch](sketch/contracts.pyi) | Declarations for the proposed API. |
+| [Example manifest](sketch/run.example.json) | Draft experiment choices and unresolved fields. |
+| [Glossary](GLOSSARY.md) | Domain terms used throughout the project. |
+
+## First milestone
+
+Build a replay-only runner for the pinned Gated DeltaNet checkpoint. Establish model loading, exact retained-token semantics, complete state cloning, and cleanup before attempting learned repair. Then measure the frozen model's task ability and the correction representation's capacity.
+
+The initial scope is deletion of records from a sealed source. Insertions, replacements, appending after repair, and serving APIs require later work. Approximate state repair does not establish privacy erasure or undo external actions.
