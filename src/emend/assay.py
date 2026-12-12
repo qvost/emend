@@ -1236,21 +1236,43 @@ def _validate_memory(value: object, *, require_graph: bool = False) -> None:
         event_wall += _int(event["wall_ns"])
     if (event_attempted, event_completed) != (preparation_attempted, preparation):
         raise AssayAdmissionError("preparation events and token counts differ")
+    if ledger["execution_policy"] == _GRAPH_POLICY and (
+        logical > 1 or ledger["workspace_imports"] or ledger["workspace_exports"]
+    ):
+        if len(events) != len(stages) or any(
+            event["status"] != "completed" for event in events
+        ):
+            raise AssayAdmissionError(
+                "completed graph execution lacks complete preparation evidence"
+            )
     # Event windows and reset windows are disjoint subsets of preparation time.
     if event_wall + reset > wall:
         raise AssayAdmissionError("preparation durations exceed their whole window")
 
 
-def _validate_memory_snapshots(value: object, *, require_graph: bool = False) -> None:
+def _validate_memory_snapshots(value: object, *, require_graph: bool = False) -> bool:
     """Validate every retained snapshot, including failed and combined windows."""
+    exact = True
     if isinstance(value, dict):
         item = _object(value)
         for name, child in item.items():
             if name == "memory" or name.endswith("_ledger"):
                 if child is not None:
                     _validate_memory(child, require_graph=require_graph)
+                    exact = _boolean(_object(child)["token_counts_exact"]) and exact
             else:
-                _validate_memory_snapshots(child, require_graph=require_graph)
+                exact = (
+                    _validate_memory_snapshots(child, require_graph=require_graph)
+                    and exact
+                )
+        if not exact and "teardown_cost" in item:
+            for name in ("teardown_cost", "workload_plus_teardown"):
+                if name in item:
+                    memory = _object(item[name])["memory"]
+                    if memory is not None and _object(memory)["token_counts_exact"]:
+                        raise AssayAdmissionError(
+                            "final scope exactness contradicts an inexact observation"
+                        )
         if item.get("teardown_complete") is True:
             for name in ("teardown_cost", "workload_plus_teardown"):
                 if name in item:
@@ -1261,7 +1283,10 @@ def _validate_memory_snapshots(value: object, *, require_graph: bool = False) ->
                         )
     elif isinstance(value, list):
         for child in _array(value):
-            _validate_memory_snapshots(child, require_graph=require_graph)
+            exact = (
+                _validate_memory_snapshots(child, require_graph=require_graph) and exact
+            )
+    return exact
 
 
 def _live_allocations(ledger: dict[str, object]) -> bool:
@@ -2993,6 +3018,12 @@ def inspect_report(path: Path) -> dict[str, object]:
         events = 0
         attempted = completed = emitted = 0
         counts_exact = True
+        unindexed_child_uncertain = False
+        child_publication_failed = report["status"] == "failed" and any(
+            _object(error)["stage"] == "child.publication"
+            for error in [report["primary_error"], *_array(report["cleanup_errors"])]
+            if error is not None
+        )
         opened_evaluation = False
         attestation_hash = (
             hashlib.sha256(files["shared-attestation"].read_bytes()).hexdigest()
@@ -3041,8 +3072,15 @@ def inspect_report(path: Path) -> dict[str, object]:
                 attempted += known[0]
                 completed += known[1]
                 emitted += known[2]
-                if treatment["status"] != "skipped":
+                if (
+                    treatment["status"] != "skipped"
+                    or result["child_index"] is not None
+                ):
                     counts_exact = False
+                elif child_publication_failed:
+                    # A failed publication can leave an actual child without an index.
+                    # Its conservative inexact result cannot be reconstructed uniquely.
+                    unindexed_child_uncertain = True
             if memory is not None:
                 ledger = _object(memory)
                 attempted += _int(ledger["attempted_input_tokens"])
@@ -3161,7 +3199,7 @@ def inspect_report(path: Path) -> dict[str, object]:
                             )
         exact = _boolean(report["token_counts_exact"])
         if (
-            exact != counts_exact
+            (exact != counts_exact and not (not exact and unindexed_child_uncertain))
             or completed > attempted
             or (exact and completed != attempted)
         ):

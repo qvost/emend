@@ -982,9 +982,9 @@ def preparation_scope(
             self.exact = True
 
         def replay(self, tokens: Sequence[int]) -> ScalarState:
-            state = super().replay(tokens)
             if self.preparation_events:
-                return state
+                return super().replay(tokens)
+            state = super().replay(tokens[:1])
             for stage in (
                 "warmup-1",
                 "warmup-2",
@@ -1009,6 +1009,10 @@ def preparation_scope(
                 if failed:
                     self.exact = False
                     raise ScalarFault("device")
+            self.inputs += len(tokens) - 1
+            self.attempted += len(tokens) - 1
+            state.tokens = tuple(tokens)
+            state.cursor = len(tokens)
             return state
 
         def ledger(self) -> s._Memory:
@@ -1037,7 +1041,7 @@ def preparation_scope(
                     dict(event) for event in self.preparation_events
                 ),
                 workspace_imports=int(
-                    bool(self.preparation_events) and not self.closed
+                    self.exact and len(self.preparation_events) == 5 and not self.closed
                 ),
                 workspace_exports=int(
                     self.exact and bool(self.preparation_events) and not self.closed
@@ -1106,6 +1110,76 @@ def test_partial_preparation_failure_is_inspectable_and_charged(
     rewrite_first_treatment(report, payload)
     with pytest.raises(a.AssayAdmissionError):
         a.inspect_report(report.artifacts)
+    if reset_failure:
+        retained["partial_reason"] = None
+        payload["token_counts_exact"] = True
+        rewrite_first_treatment(report, payload)
+        with pytest.raises(a.AssayAdmissionError, match="exactness"):
+            a.inspect_report(report.artifacts)
+
+
+def test_inspection_rejects_preparation_reclassified_as_logical_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    preparation_scope(monkeypatch, weights)
+    weights.answer_fault = ScalarFault("device")
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert a.inspect_report(report.artifacts)["status"] == "failed"
+    payload = a._object(
+        json.loads((report.artifacts.parent / "report.json").read_bytes())
+    )
+
+    def reclassify(value: object) -> None:
+        if isinstance(value, dict):
+            item = a._object(value)
+            if "preparation_events" in item:
+                item["logical_input_tokens"] = item["input_tokens"]
+                item["logical_attempted_input_tokens"] = item["attempted_input_tokens"]
+                for field in (
+                    "preparation_input_tokens",
+                    "preparation_attempted_input_tokens",
+                    "preparation_wall_ns",
+                    "preparation_reset_wall_ns",
+                ):
+                    item[field] = 0
+                item["preparation_events"] = []
+            for child in item.values():
+                reclassify(child)
+        elif isinstance(value, list):
+            for child in a._array(value):
+                reclassify(child)
+
+    reclassify(payload)
+    rewrite_first_treatment(report, payload)
+    with pytest.raises(a.AssayAdmissionError, match="complete preparation"):
+        a.inspect_report(report.artifacts)
+
+
+@pytest.mark.parametrize("publication_failure", [False, True])
+def test_opened_skipped_child_keeps_inexact_failed_report_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, publication_failure: bool
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+
+    def interrupt(*args: object, **kwargs: object) -> object:
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(s, "_run_treatment", interrupt)
+    if publication_failure:
+
+        def fail_publication(*args: object, **kwargs: object) -> object:
+            raise OSError("publication unavailable")
+
+        monkeypatch.setattr(s, "_publish", fail_publication)
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert report.status == "failed" and not report.token_counts_exact
+    assert weights.closes == 1 and not weights.scopes
+    first = report.schedules[0]
+    assert first.treatment.status == "skipped"
+    assert first.treatment.teardown_cost.memory is None
+    assert (first.child_index is None) is publication_failure
+    assert a.inspect_report(report.artifacts)["status"] == "failed"
 
 
 def test_inspection_rejects_hash_valid_graph_accounting_tampering(
