@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+from collections.abc import Iterator
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal, Never
@@ -20,7 +22,9 @@ from emend.backend import (
     STATE_BYTES,
     CompatibilityError,
     FrozenModel,
+    StateBackend,
     StateOwnershipError,
+    _TokenGraph,
     convert_checkpoint,
     source_schema,
     split_packed_mlp,
@@ -29,6 +33,132 @@ from emend.context import Query
 
 if TYPE_CHECKING:
     from torch import Tensor
+
+
+class _HostStream:
+    def wait_stream(self, other: _HostStream) -> None:
+        pass
+
+    def synchronize(self) -> None:
+        pass
+
+
+@pytest.fixture
+def graph_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise real workspace ownership while replacing CUDA scheduling only."""
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: _HostStream())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *args: _HostStream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(FrozenModel, "synchronize", lambda self: None)
+
+    class HostGraph:
+        def __init__(self, workspace: _TokenGraph) -> None:
+            self.workspace = workspace
+
+        def replay(self) -> None:
+            cursor = self.workspace.cursor
+            with torch.no_grad():
+                self.workspace._body()
+            self.workspace._bind(cursor)
+
+        def reset(self) -> None:
+            pass
+
+    def capture(workspace: _TokenGraph) -> None:
+        # Capture records kernels without executing a model token. HostGraph
+        # executes the body only on explicit validation/logical replay.
+        workspace.graph = HostGraph(workspace)  # type: ignore[assignment]
+        workspace.pool = (id(workspace), 0)
+
+    monkeypatch.setattr(_TokenGraph, "_capture", capture)
+
+
+class GraphWeights(FrozenModel):
+    """CPU graph-plumbing model with new recurrence outputs and in-place convs."""
+
+    def __init__(self) -> None:
+        class Model(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(1), requires_grad=False)
+                self.calls = 0
+                self.bad_state: set[int] = set()
+                self.bad_logits: set[int] = set()
+                self.fail_at: int | None = None
+                self.failure: BaseException = RuntimeError("Injected graph execution")
+
+            def forward(
+                self,
+                *,
+                input_ids: Tensor,
+                past_key_values: Cache,
+                use_cache: bool,
+                return_dict: bool,
+                logits_to_keep: int,
+            ) -> SimpleNamespace:
+                assert use_cache and return_dict and logits_to_keep == 1
+                assert not torch.is_grad_enabled() and not self.training
+                self.calls += 1
+                if self.calls == self.fail_at:
+                    raise self.failure
+                for index in range(24):
+                    if index < len(past_key_values.layers):
+                        state = past_key_values.layers[index].state
+                        recurrent = state["recurrent_state"] + 1
+                        # A later finite state lets tests distinguish query
+                        # ingestion boundaries from per-token rejection.
+                        recurrent = recurrent.nan_to_num(nan=1.0)
+                        conv = state["conv_state"]
+                        for tensor in conv:
+                            tensor.add_(1)
+                    else:
+                        recurrent = torch.ones(1, 4, 256, 256)
+                        conv = tuple(
+                            torch.ones(1, 1024, 4, dtype=torch.bfloat16)
+                            for _ in range(3)
+                        )
+                    if self.calls in self.bad_state:
+                        recurrent[0, 0, 0, 0] = float("nan")
+                    past_key_values.update(
+                        recurrent_state=recurrent,
+                        conv_state=conv,
+                        layer_idx=index,
+                        offset=1,
+                    )
+                logits = torch.zeros(1, 1, 32000)
+                logits[..., 7] = input_ids[0, 0].float() + 1
+                if self.calls in self.bad_logits:
+                    logits[..., 0] = float("nan")
+                return SimpleNamespace(logits=logits, past_key_values=past_key_values)
+
+        self.model = Model().eval()
+        super().__init__(self.model, {"test_double": True})
+
+
+def _graph_scope(weights: FrozenModel) -> StateBackend:
+    scope = weights.scope()
+    scope._use_graph = True
+    return scope
+
+
+def _state_pointers(scope: StateBackend) -> set[int]:
+    result: set[int] = set()
+    for allocation in scope._live.values():
+        assert allocation.cache is not None
+        for layer in allocation.cache.layers:
+            for tensor in (layer.state["recurrent_state"], *layer.state["conv_state"]):
+                pointer = tensor.untyped_storage().data_ptr()
+                assert pointer not in result
+                result.add(pointer)
+    return result
+
+
+def _leaves(error: BaseException) -> Iterator[BaseException]:
+    if isinstance(error, BaseExceptionGroup):
+        for child in error.exceptions:
+            yield from _leaves(child)
+    else:
+        yield error
 
 
 class StorageWeights(FrozenModel):
@@ -534,4 +664,605 @@ def test_interrupted_answer_retains_emitted_ids_and_original_interrupt(
     assert scope.fingerprint(original) == before
     scope.close()
     assert scope.ledger().live_state_bytes == 0
+    weights.close()
+
+
+def test_graph_leases_keep_snapshots_readouts_and_other_scopes_independent(
+    graph_host: None,
+) -> None:
+    weights = GraphWeights()
+    scope, other = _graph_scope(weights), _graph_scope(weights)
+    eager = weights._eager_token_scope()
+    original = scope.replay((1,))
+    reference = eager.replay((1,))
+    before = scope.fingerprint(original)
+    readout = scope.read_logits(original)
+    assert scope._graph is None and scope.ledger().preparation_input_tokens == 0
+    branch = scope.consume(original, (3, 4, 5))
+    expected = eager.consume(reference, (3, 4, 5))
+    assert scope.fingerprint(branch) == eager.fingerprint(expected)
+    branch_before = scope.fingerprint(branch)
+    branch_readout = scope._get(branch).logits
+    assert branch_readout is not None
+    kept_readout = branch_readout.clone()
+    scratch = scope.fork(original)
+    eager_scratch = eager.fork(reference)
+    query = Query("graph", (8, 9), 4)
+    assert scope.answer(scratch, query) == eager.answer(eager_scratch, query)
+    assert scope.fingerprint(scratch) == eager.fingerprint(eager_scratch)
+    assert scope.fingerprint(original) == before
+    assert scope.fingerprint(branch) == branch_before
+    assert torch.equal(readout, scope.read_logits(original))
+    assert torch.equal(branch_readout, kept_readout)
+    other_state = other.replay((1, 8, 9))
+    assert other_state.cursor == 3
+    assert scope.fingerprint(branch) == branch_before
+    assert len(_state_pointers(scope)) == 288
+    assert _state_pointers(scope).isdisjoint(_state_pointers(other))
+    assert scope._graph is not None and other._graph is not None
+    assert scope._graph.pool != other._graph.pool
+    assert {t.data_ptr() for t in scope._graph.static}.isdisjoint(
+        _state_pointers(scope)
+    )
+    ledger = scope.ledger()
+    assert ledger.workspace_imports == ledger.workspace_exports == 2
+    assert ledger.logical_input_tokens == ledger.logical_attempted_input_tokens == 9
+    assert (
+        ledger.preparation_input_tokens
+        == ledger.preparation_attempted_input_tokens
+        == 4
+    )
+    assert ledger.input_tokens == ledger.attempted_input_tokens == 13
+    assert ledger.token_counts_exact
+    assert ledger.preparation_wall_ns >= ledger.preparation_reset_wall_ns > 0
+    assert [
+        (row["stage"], row["input_tokens"], row["status"])
+        for row in ledger.preparation_events
+    ] == [
+        ("warmup-1", 1, "completed"),
+        ("warmup-2", 1, "completed"),
+        ("warmup-3", 1, "completed"),
+        ("capture-recording", 0, "completed"),
+        ("capture-validation", 1, "completed"),
+    ]
+    assert ledger.live_workspace_bytes > STATE_BYTES
+    assert ledger.live_graphs == 1 and ledger.graph_intermediate_bytes is None
+    assert ledger.live_state_bytes >= 4 * STATE_BYTES
+    assert ledger.live_readout_bytes == 4 * kept_readout.untyped_storage().nbytes()
+    for current in (scope, other, eager):
+        current.close()
+        current.close()
+        closed = current.ledger()
+        assert (
+            closed.live_states
+            == closed.live_state_bytes
+            == closed.live_readout_bytes
+            == 0
+        )
+        assert closed.live_workspace_bytes == closed.live_graphs == 0
+        if current._graph is not None:
+            assert current._graph.closed and current._graph.pool is None
+            assert current._graph.cache is current._graph.graph is None
+            assert not tuple(current._graph.tensors())
+    weights.close()
+
+
+@pytest.mark.parametrize("stage", ["capture", "import", "export", "clone"])
+def test_graph_failures_register_storage_preserve_parents_and_poison_workspace(
+    graph_host: None,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    weights = GraphWeights()
+    scope = _graph_scope(weights)
+    original = scope.replay((1,))
+    before = scope.fingerprint(original)
+    if stage == "import":
+        scope.consume(original, (4,))
+    failure = RuntimeError(f"Injected graph {stage}")
+    method = {"capture": "_capture", "import": "enter", "export": "export"}.get(stage)
+    observed: list[int] = []
+
+    def fail(workspace: _TokenGraph, *args: object) -> Never:
+        assert scope._graph is workspace and scope._leased
+        observed.append(scope.ledger().live_workspace_bytes)
+        raise failure
+
+    if method is not None:
+        monkeypatch.setattr(_TokenGraph, method, fail)
+    else:
+        clone = torch.Tensor.clone
+
+        def fail_clone(tensor: Tensor, *args: object, **kwargs: object) -> Tensor:
+            workspace = scope._graph
+            if workspace is not None and len(workspace.partial) == 2:
+                assert scope._leased
+                observed.append(scope.ledger().live_workspace_bytes)
+                raise failure
+            return clone(tensor)
+
+        monkeypatch.setattr(torch.Tensor, "clone", fail_clone)
+    with pytest.raises(RuntimeError) as caught:
+        scope.consume(original, (5, 6))
+    assert caught.value is failure and observed[0] > 0
+    assert scope.fingerprint(original) == before
+    ledger = scope.ledger()
+    assert ledger.live_states == (2 if stage == "import" else 1)
+    assert ledger.live_workspace_bytes == ledger.live_graphs == 0
+    assert scope._graph is not None and scope._graph.failed and scope._graph.closed
+    with pytest.raises(StateOwnershipError):
+        scope.consume(original, (7,))
+    if stage in ("capture", "clone"):
+        assert not ledger.token_counts_exact and ledger.partial_reason
+    if stage == "capture":
+        assert (
+            ledger.preparation_input_tokens
+            == ledger.preparation_attempted_input_tokens
+            == 3
+        )
+        assert ledger.input_tokens == ledger.attempted_input_tokens == 4
+    monkeypatch.undo()
+    # Restore the CPU synchronization hook after removing fault injection.
+    monkeypatch.setattr(weights, "synchronize", lambda: None)
+    scope.close()
+    assert scope.ledger().live_state_bytes == scope.ledger().live_readout_bytes == 0
+    weights.close()
+
+
+def test_graph_lease_rejects_overlap_foreign_and_released_handles(
+    graph_host: None,
+) -> None:
+    weights = GraphWeights()
+    scope, other = _graph_scope(weights), _graph_scope(weights)
+    original = scope.replay((1,))
+    foreign = other.replay((1,))
+    with pytest.raises(StateOwnershipError):
+        with scope._lease(other._get(foreign), 5):
+            pytest.fail("A foreign allocation entered the workspace")
+    with scope._lease(scope._get(original), 5):
+        with pytest.raises(StateOwnershipError):
+            with scope._lease(scope._get(original), 6):
+                pytest.fail("An overlapping lease was accepted")
+        with pytest.raises(StateOwnershipError):
+            scope.fork(original)
+        with pytest.raises(StateOwnershipError):
+            scope.release(original)
+        with pytest.raises(StateOwnershipError):
+            scope.close()
+        with pytest.raises(StateOwnershipError):
+            weights.close()
+    scope.release(original)
+    with pytest.raises(StateOwnershipError):
+        scope.consume(original, (6,))
+    scope.close()
+    other.close()
+    weights.close()
+
+
+@pytest.mark.parametrize("field", ["shape", "dtype", "alias", "metadata"])
+def test_graph_boundary_keeps_complete_layout_and_ownership_checks(
+    graph_host: None,
+    field: str,
+) -> None:
+    weights = GraphWeights()
+    scope = _graph_scope(weights)
+    original = scope.replay((1, 5))
+    workspace = scope._graph
+    assert workspace is not None and workspace.cache is not None
+    layer = workspace.cache.layers[0]
+    if field == "shape":
+        layer.state["recurrent_state"] = torch.zeros(1)
+    elif field == "dtype":
+        layer.state["recurrent_state"] = layer.state["recurrent_state"].to(
+            torch.bfloat16
+        )
+    elif field == "metadata":
+        layer.extra_persistent_value = 1
+    else:
+        source = scope._get(original).cache
+        assert source is not None
+        layer.state["recurrent_state"] = source.layers[0].state["recurrent_state"]
+    with pytest.raises(CompatibilityError if field != "alias" else StateOwnershipError):
+        workspace.validate_boundary()
+    scope.close()
+    weights.close()
+
+
+def test_graph_query_state_rejection_waits_for_existing_ingestion_boundary(
+    graph_host: None,
+) -> None:
+    weights = GraphWeights()
+    scope = _graph_scope(weights)
+    original = scope.replay((1, 5))
+    scratch = scope.fork(original)
+    # The first query token is nonfinite, then the second restores finite state.
+    weights.model.bad_state.add(weights.model.calls + 1)
+    before = scope.ledger()
+    assert scope.answer(scratch, Query("boundary", (8, 9), 1)) == (7,)
+    after = scope.ledger()
+    assert after.input_tokens - before.input_tokens == 2
+    assert after.attempted_input_tokens - before.attempted_input_tokens == 2
+    assert after.token_counts_exact and scratch.cursor == 4
+    scope.close()
+    weights.close()
+
+
+@pytest.mark.parametrize("failure", ["state", "logits", "interrupt", "forward"])
+def test_graph_feedback_failures_preserve_partial_ids_and_input_counts(
+    graph_host: None,
+    failure: str,
+) -> None:
+    from emend import study
+    from emend.backend import AnswerError
+
+    weights = GraphWeights()
+    scope = _graph_scope(weights)
+    original = scope.replay((1, 5))
+    before = scope.fingerprint(original)
+    scratch = scope.fork(original)
+    fail_at = weights.model.calls + 2
+    interrupt = KeyboardInterrupt()
+    if failure == "state":
+        weights.model.bad_state.add(fail_at)
+    elif failure == "logits":
+        weights.model.bad_logits.add(fail_at)
+    else:
+        weights.model.fail_at = fail_at
+        if failure == "interrupt":
+            weights.model.failure = interrupt
+    baseline = scope.ledger()
+    with pytest.raises(
+        KeyboardInterrupt if failure == "interrupt" else AnswerError
+    ) as caught:
+        scope.answer(scratch, Query("feedback", (8,), 128))
+    assert study._partial_tokens(caught.value) == (7,)
+    if failure == "interrupt":
+        assert caught.value is interrupt
+    after = scope.ledger()
+    assert after.emitted_tokens - baseline.emitted_tokens == 1
+    assert after.attempted_input_tokens - baseline.attempted_input_tokens == 2
+    assert after.input_tokens - baseline.input_tokens == (
+        2 if failure == "state" else 1
+    )
+    assert after.token_counts_exact == (failure == "state")
+    assert scope.fingerprint(original) == before
+    assert after.live_workspace_bytes == after.live_graphs == 0
+    with pytest.raises(StateOwnershipError):
+        scope.consume(original, (5,))
+    scope.release(scratch)
+    scope.close()
+    weights.close()
+
+
+def test_graph_failed_warmup_counts_unknown_completion_and_restores_before_cleanup(
+    graph_host: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    weights = GraphWeights()
+    scope = _graph_scope(weights)
+    original = scope.replay((1,))
+    before = scope.fingerprint(original)
+    weights.model.fail_at = weights.model.calls + 2
+    restored: list[bool] = []
+    close = _TokenGraph.close
+
+    def inspect_close(workspace: _TokenGraph) -> None:
+        assert workspace.cache is not None
+        restored.append(
+            workspace.cursor == original.cursor
+            and all(
+                layer.get_seq_length() == original.cursor
+                for layer in workspace.cache.layers
+            )
+        )
+        assert all(
+            torch.equal(tensor, torch.ones_like(tensor)) for tensor in workspace.static
+        )
+        close(workspace)
+
+    monkeypatch.setattr(_TokenGraph, "close", inspect_close)
+    with pytest.raises(RuntimeError):
+        scope.consume(original, (5,))
+    ledger = scope.ledger()
+    assert restored == [True]
+    assert (
+        ledger.preparation_attempted_input_tokens == 2
+        and ledger.preparation_input_tokens == 1
+    )
+    assert ledger.attempted_input_tokens == 3 and ledger.input_tokens == 2
+    assert not ledger.token_counts_exact and ledger.partial_reason
+    assert scope.fingerprint(original) == before
+    monkeypatch.setattr(_TokenGraph, "close", close)
+    scope.close()
+    weights.close()
+
+
+def test_graph_preparation_reset_failure_retains_known_forward_counts(
+    graph_host: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    weights = GraphWeights()
+    scope = _graph_scope(weights)
+    original = scope.replay((1,))
+    reset = _TokenGraph._reset_preparation
+    calls = 0
+
+    def fail_final(workspace: _TokenGraph, source: Cache) -> None:
+        nonlocal calls
+        calls += 1
+        reset(workspace, source)
+        if calls == 5:
+            raise RuntimeError("Injected final restoration bookkeeping")
+
+    monkeypatch.setattr(_TokenGraph, "_reset_preparation", fail_final)
+    with pytest.raises(RuntimeError):
+        scope.consume(original, (5,))
+    ledger = scope.ledger()
+    assert (
+        ledger.preparation_attempted_input_tokens
+        == ledger.preparation_input_tokens
+        == 4
+    )
+    assert ledger.attempted_input_tokens == ledger.input_tokens == 5
+    assert ledger.logical_input_tokens == ledger.logical_attempted_input_tokens == 1
+    assert not ledger.token_counts_exact and ledger.partial_reason
+    assert ledger.live_workspace_bytes == ledger.live_graphs == 0
+    scope.close()
+    weights.close()
+
+
+def test_graph_execution_and_ordered_cleanup_failures_keep_live_workspace_owned(
+    graph_host: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    weights = GraphWeights()
+    scope = _graph_scope(weights)
+    original = scope.replay((1, 5))
+    workspace = scope._graph
+    assert workspace is not None and workspace.graph is not None
+    primary = RuntimeError("Injected execution failure")
+    synchronization = RuntimeError("Injected synchronization cleanup failure")
+    reset_failure = RuntimeError("Injected graph reset failure")
+    release_failure = RuntimeError("Injected candidate release failure")
+
+    def fail_replay() -> Never:
+        raise primary
+
+    def fail_synchronize() -> Never:
+        raise synchronization
+
+    def fail_reset() -> Never:
+        raise reset_failure
+
+    dispose = scope._dispose
+
+    def fail_candidate(allocation: object) -> None:
+        if allocation.handle is not original:  # type: ignore[attr-defined]
+            raise release_failure
+        dispose(allocation)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(workspace.graph, "replay", fail_replay)
+    monkeypatch.setattr(workspace.graph, "reset", fail_reset)
+    monkeypatch.setattr(weights, "synchronize", fail_synchronize)
+    monkeypatch.setattr(scope, "_dispose", fail_candidate)
+    with pytest.raises(BaseExceptionGroup) as caught:
+        scope.consume(original, (6,))
+    assert tuple(_leaves(caught.value)) == (
+        primary,
+        synchronization,
+        reset_failure,
+        release_failure,
+    )
+    assert scope in weights._scopes and scope.ledger().live_workspace_bytes > 0
+    with pytest.raises(BaseExceptionGroup) as closing:
+        scope.close()
+    assert tuple(_leaves(closing.value)) == (
+        synchronization,
+        reset_failure,
+        release_failure,
+    )
+    assert original._serial not in scope._live
+    assert not scope._closed and scope in weights._scopes
+    with pytest.raises(StateOwnershipError):
+        weights.close()
+    monkeypatch.undo()
+    monkeypatch.setattr(weights, "synchronize", lambda: None)
+    scope.close()
+    assert scope._closed and scope not in weights._scopes
+    assert scope.ledger().live_workspace_bytes == scope.ledger().live_states == 0
+    weights.close()
+
+
+def test_private_eager_reference_and_whole_input_diagnostics_keep_distinct_policies() -> (
+    None
+):
+    weights = StorageWeights()
+    default, eager, whole = (
+        weights.scope(),
+        weights._eager_token_scope(),
+        weights.scope(token_step=False),
+    )
+    for scope in (default, eager):
+        assert scope.token_step and not scope._use_graph
+        assert (
+            scope.execution_policy
+            == scope.ledger().execution_policy
+            == "eager-fixed-token-step-v1"
+        )
+        scope.replay((1, 5))
+        assert scope._graph is None and scope.ledger().preparation_input_tokens == 0
+    assert whole.execution_policy == "whole-or-segmented-fla-diagnostic-v1"
+    whole.replay((1, 5))
+    assert whole._graph is None and whole.ledger().preparation_input_tokens == 0
+    for scope in (default, eager, whole):
+        scope.close()
+    weights.close()
+
+
+@pytest.mark.parametrize("stage", ["capture", "feedback"])
+@pytest.mark.parametrize("kind", ["oom", "device"])
+def test_graph_cuda_failures_keep_unsafe_category_without_gpu_work(
+    graph_host: None,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    kind: str,
+) -> None:
+    from emend import study
+    from emend.backend import AnswerError, BackendError
+
+    weights = GraphWeights()
+    scope = _graph_scope(weights)
+    original = scope.replay((1,))
+    primary = (
+        torch.cuda.OutOfMemoryError("Injected graph OOM")
+        if kind == "oom"
+        else RuntimeError("Injected CUDA device failure")
+    )
+    if stage == "capture":
+
+        def fail_capture(workspace: _TokenGraph) -> Never:
+            raise primary
+
+        monkeypatch.setattr(_TokenGraph, "_capture", fail_capture)
+        with pytest.raises(BackendError) as caught:
+            scope.consume(original, (5,))
+        assert caught.value.kind == kind and caught.value.__cause__ is primary
+    else:
+        scope.consume(original, (5,))
+        scratch = scope.fork(original)
+        weights.model.fail_at = weights.model.calls + 2
+        weights.model.failure = primary
+        with pytest.raises(AnswerError) as answer:
+            scope.answer(scratch, Query("unsafe", (8,), 128))
+        assert answer.value.partial_tokens == (7,)
+        assert [error.kind for error in study._errors(answer.value, "graph")] == [kind]
+        assert study._unsafe(study._errors(answer.value, "graph"))
+    assert scope.ledger().live_workspace_bytes == 0
+    scope.close()
+    weights.close()
+
+
+def test_graph_refuses_weights_that_left_eval_without_preparation(
+    graph_host: None,
+) -> None:
+    weights = GraphWeights()
+    scope = _graph_scope(weights)
+    original = scope.replay((1,))
+    calls = weights.model.calls
+    weights.model.train()
+    with pytest.raises(CompatibilityError):
+        scope.consume(original, (5,))
+    assert weights.model.calls == calls and scope._graph is None
+    assert scope.ledger().live_states == 1
+    weights.model.eval()
+    scope.close()
+    weights.close()
+
+
+@pytest.mark.parametrize("stage", ["import", "export"])
+def test_graph_partial_transfers_keep_every_allocation_registered(
+    graph_host: None,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    weights = GraphWeights()
+    scope = _graph_scope(weights)
+    original = scope.replay((1, 5))
+    before = scope.fingerprint(original)
+    workspace = scope._graph
+    assert workspace is not None
+    static_pointers = {tensor.data_ptr() for tensor in workspace.static}
+    copy = torch.Tensor.copy_
+    transfers = 0
+    primary = RuntimeError(f"Injected partial {stage}")
+
+    def fail_copy(
+        destination: Tensor, source: Tensor, *args: object, **kwargs: object
+    ) -> Tensor:
+        nonlocal transfers
+        selected = (
+            destination.data_ptr() in static_pointers
+            if stage == "import"
+            else source.data_ptr() in static_pointers
+            and destination.data_ptr() not in static_pointers
+        )
+        if selected:
+            transfers += 1
+            if transfers == 3:
+                ledger = scope.ledger()
+                assert ledger.live_states == 2 and ledger.live_workspace_bytes > 0
+                if stage == "export":
+                    candidate = next(
+                        allocation
+                        for allocation in scope._live.values()
+                        if allocation.handle is not original
+                    )
+                    assert candidate.logits is not None and workspace.logits is not None
+                    assert candidate.logits.data_ptr() != workspace.logits.data_ptr()
+                    assert torch.equal(candidate.logits, workspace.logits)
+                raise primary
+        return copy(destination, source)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", fail_copy)
+    with pytest.raises(RuntimeError) as caught:
+        scope.consume(original, (8, 9))
+    assert caught.value is primary and transfers == 3
+    assert scope.fingerprint(original) == before
+    ledger = scope.ledger()
+    assert (
+        ledger.live_states == 1
+        and ledger.live_workspace_bytes == ledger.live_graphs == 0
+    )
+    assert ledger.workspace_exports == 1
+    assert ledger.logical_input_tokens == (2 if stage == "import" else 4)
+    assert ledger.attempted_input_tokens == ledger.input_tokens
+    assert ledger.token_counts_exact
+    assert workspace.failed and workspace.closed
+    scope.close()
+    assert scope.ledger().live_state_bytes == scope.ledger().live_readout_bytes == 0
+    weights.close()
+
+
+def test_actual_capture_body_failure_keeps_graph_registered_until_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    weights = GraphWeights()
+    monkeypatch.setattr(weights, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: _HostStream())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *args: _HostStream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "graph", lambda graph, **kwargs: nullcontext())
+    scope = _graph_scope(weights)
+    original = scope.replay((1,))
+    before = scope.fingerprint(original)
+    primary = RuntimeError("Injected capture-body failure")
+    weights.model.fail_at = weights.model.calls + 4
+    weights.model.failure = primary
+    registered: list[bool] = []
+
+    class CaptureGraph:
+        def reset(self) -> None:
+            workspace = scope._graph
+            assert workspace is not None and id(workspace.graph) == id(self)
+            assert scope.ledger().live_workspace_bytes > 0
+            registered.append(True)
+
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", CaptureGraph)
+    with pytest.raises(RuntimeError) as caught:
+        scope.consume(original, (5,))
+    assert caught.value is primary and registered == [True]
+    assert scope.fingerprint(original) == before
+    ledger = scope.ledger()
+    assert (
+        ledger.preparation_input_tokens
+        == ledger.preparation_attempted_input_tokens
+        == 3
+    )
+    assert ledger.input_tokens == ledger.attempted_input_tokens == 4
+    assert ledger.preparation_events[-1]["stage"] == "capture-recording"
+    assert ledger.preparation_events[-1]["input_tokens"] == 0
+    assert ledger.preparation_events[-1]["status"] == "attempted"
+    assert not ledger.token_counts_exact and ledger.partial_reason
+    assert ledger.live_workspace_bytes == ledger.live_graphs == 0
+    scope.close()
     weights.close()

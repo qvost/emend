@@ -9,7 +9,9 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
-from collections.abc import Iterator, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -33,6 +35,7 @@ MLP_PARENT = "9cf5402dafe9501086ac30482479d4cf22f05c9a"
 D_PARENT = "be6f0015569f1a818e5ab7e31052242ee99abed1"
 LAYERS = 24
 STATE_BYTES = 25_755_648
+TOKEN_GRAPH_POLICY = "private-scope-token-graph-v1"
 
 
 class CompatibilityError(ValueError):
@@ -72,6 +75,32 @@ class AnswerError(BackendError):
             kind=cast(Literal["oom", "device", "synchronization", "backend"], kind),
         )
         self.partial_tokens = partial_tokens
+
+
+def _execution_error(error: BaseException) -> BaseException:
+    """Classify CUDA failures without changing interruption or cleanup order."""
+    if isinstance(error, BaseExceptionGroup):
+        children = [_execution_error(child) for child in error.exceptions]
+        if all(
+            child is original
+            for child, original in zip(children, error.exceptions, strict=True)
+        ):
+            return error
+        return error.derive(children)
+    kind: Literal["oom", "device"]
+    if isinstance(error, torch.cuda.OutOfMemoryError):
+        kind = "oom"
+    elif (
+        isinstance(error, RuntimeError)
+        and not isinstance(error, BackendError)
+        and "cuda" in str(error).lower()
+    ):
+        kind = "device"
+    else:
+        return error
+    classified = BackendError(str(error), kind=kind)
+    classified.__cause__ = error
+    return classified
 
 
 def file_digest(path: Path) -> str:
@@ -263,6 +292,9 @@ class FrozenModel:
             "unexplained_missing_keys": [],
             "unexplained_unexpected_keys": [],
             "numerical_policy": "fixed-token-step-v1 default; BF16 weights/activations; FP32 value-first recurrent state; no autograd; whole-input and segmented FLA fused/chunk execution available only as distinct diagnostics",
+            "execution_policy": TOKEN_GRAPH_POLICY,
+            "execution_policy_detail": "Empty first token eager; initialized q_len=1 whole-model CUDA graph; eval/no_grad/use_cache/logits_to_keep=1; 24 FP32 recurrent outputs copied into static inputs; 72 BF16 convolution buffers updated in place; finite logits checked each token, distinct state reduction checked at replay/query/feedback boundaries; exclusive per-scope workspace/pool; durable state and cloned readout exported once per replay or answer; three real warmups and one capture-validation replay charged as preparation inputs",
+            "execution_source_sha256": file_digest(Path(__file__)),
             "cache_metadata_policy": "Exact pinned Cache and FLALayer; normalize unused cache-wide _seen_tokens to the independently checked per-layer cursors",
         }
         try:
@@ -300,6 +332,12 @@ class FrozenModel:
             torch.cuda.reset_peak_memory_stats(self.device)
         scope = StateBackend(self, token_step=token_step)
         self._scopes.add(scope)
+        return scope
+
+    def _eager_token_scope(self) -> StateBackend:
+        """Validation reference on these weights, using eager fixed token steps."""
+        scope = self.scope(token_step=True)
+        scope._use_graph = False
         return scope
 
     @property
@@ -394,6 +432,20 @@ class MemoryLedger:
     attempted_input_tokens: int
     token_counts_exact: bool
     partial_reason: str | None
+    live_workspace_bytes: int
+    live_graphs: int
+    graph_intermediate_bytes: int | None
+    graph_intermediate_accounting: str
+    logical_input_tokens: int
+    logical_attempted_input_tokens: int
+    preparation_input_tokens: int
+    preparation_attempted_input_tokens: int
+    preparation_wall_ns: int
+    preparation_reset_wall_ns: int
+    preparation_events: tuple[dict[str, object], ...]
+    workspace_imports: int
+    workspace_exports: int
+    execution_policy: str
 
 
 def _storage_bytes(tensors: Iterator[Tensor]) -> int:
@@ -415,6 +467,296 @@ def _state_tensors(cache: Cache) -> Iterator[Tensor]:
                 for tensor in value:
                     if isinstance(tensor, Tensor):
                         yield tensor
+
+
+class _TokenGraph:
+    """One scope's static storage and graph. Durable snapshots never borrow it."""
+
+    def __init__(self, scope: StateBackend) -> None:
+        self.scope = scope
+        self.cache: Cache | None = None
+        self.static: tuple[Tensor, ...] = ()
+        self.partial: list[Tensor] = []
+        self.recurrences: list[Tensor] = []
+        self.ids: Tensor | None = None
+        self.logits: Tensor | None = None
+        self.finite: Tensor | None = None
+        self.state_finite: Tensor | None = None
+        self.graph: torch.cuda.CUDAGraph | None = None
+        self.stream: torch.cuda.Stream | None = None
+        self.pool: tuple[int, int] | None = None
+        self.cursor = 0
+        self.ready = False
+        self.failed = False
+        self.closed = False
+        self.imports = 0
+        self.exports = 0
+
+    def tensors(self, *, readout: bool = False) -> Iterator[Tensor]:
+        if readout:
+            if self.logits is not None:
+                yield self.logits
+            return
+        yield from self.static
+        yield from self.partial
+        yield from self.recurrences
+        if self.cache is not None:
+            yield from _state_tensors(self.cache)
+        for tensor in (self.ids, self.finite, self.state_finite):
+            if tensor is not None:
+                yield tensor
+
+    def _bind(self, cursor: int) -> None:
+        assert self.cache is not None
+        for index, layer in enumerate(self.cache.layers):
+            layer.state["recurrent_state"] = self.static[4 * index]
+            layer.state["conv_state"] = tuple(
+                self.static[4 * index + 1 : 4 * index + 4]
+            )
+        self._set_cursor(cursor)
+
+    def _set_cursor(self, cursor: int) -> None:
+        assert self.cache is not None
+        self.cursor = cursor
+        self.cache._seen_tokens = cursor
+        for layer in self.cache.layers:
+            layer._seen_tokens = cursor
+
+    def _restore(self, source: Cache) -> None:
+        for destination, value in zip(self.static, _state_tensors(source), strict=True):
+            destination.copy_(value)
+        self._bind(source.get_seq_length())
+
+    def _body(self) -> Tensor:
+        assert self.ids is not None and self.cache is not None
+        model = self.scope._weights._model
+        if model is None:
+            raise StateOwnershipError("Shared weights are closed")
+        output = model(
+            input_ids=self.ids,
+            past_key_values=self.cache,
+            use_cache=True,
+            return_dict=True,
+            logits_to_keep=1,
+        )
+        self.logits = cast(Tensor, output.logits).detach()
+        if output.past_key_values is not self.cache:
+            raise CompatibilityError("Captured model replaced the registered Cache")
+        if tuple(self.logits.shape) != (1, 1, 32000):
+            raise CompatibilityError("Invalid captured next-token logits")
+        self.recurrences.clear()
+        for index, layer in enumerate(self.cache.layers):
+            recurrent = layer.state["recurrent_state"]
+            self.recurrences.append(recurrent)
+            original = self.static[4 * index]
+            if recurrent.dtype != torch.float32 or recurrent.shape != original.shape:
+                raise CompatibilityError("Captured recurrent output layout differs")
+            if recurrent.data_ptr() == original.data_ptr():
+                raise CompatibilityError("Pinned recurrence must return fresh storage")
+            original.copy_(recurrent)
+            for actual, expected in zip(
+                layer.state["conv_state"],
+                self.static[4 * index + 1 : 4 * index + 4],
+                strict=True,
+            ):
+                if actual.data_ptr() != expected.data_ptr():
+                    raise CompatibilityError(
+                        "Pinned convolution replaced static storage"
+                    )
+        if len(self.recurrences) != LAYERS:
+            raise CompatibilityError("Captured model did not return 24 recurrences")
+        self.finite = torch.isfinite(self.logits).all()
+        # Compute state validity here, but retain the eager rejection boundaries.
+        self.state_finite = torch.stack(
+            [torch.isfinite(tensor).all() for tensor in self.static]
+        ).all()
+        return self.logits
+
+    def _warmup(self) -> Tensor:
+        result = self._body()
+        assert self.stream is not None and self.finite is not None
+        self.stream.synchronize()
+        if not bool(self.finite.item()):
+            raise CompatibilityError("Nonfinite preparation logits")
+        return result
+
+    def _capture(self) -> None:
+        self.graph = torch.cuda.CUDAGraph()  # type: ignore[no-untyped-call]
+        with torch.no_grad(), torch.cuda.graph(self.graph, stream=self.stream):
+            self._body()
+        assert self.stream is not None
+        self.stream.synchronize()
+        self.pool = self.graph.pool()  # type: ignore[no-untyped-call]
+
+    def _replay(self) -> Tensor:
+        assert (
+            self.graph is not None
+            and self.logits is not None
+            and self.finite is not None
+        )
+        self.graph.replay()  # type: ignore[no-untyped-call]
+        if not bool(self.finite.item()):
+            raise CompatibilityError("Nonfinite token logits")
+        return self.logits
+
+    def _reset_preparation(self, source: Cache) -> None:
+        start = time.perf_counter_ns()
+        try:
+            self._restore(source)
+            self.scope._weights.synchronize()
+        finally:
+            self.scope._preparation_reset_ns += time.perf_counter_ns() - start
+
+    def prepare(self, source: Cache, token: int) -> None:
+        from fla.models.cache_utils import Cache
+
+        start = time.perf_counter_ns()
+        try:
+            self.cache = Cache()
+            self.ids = torch.tensor(
+                [[token]], device=self.scope._weights.device, dtype=torch.long
+            )
+            for index, layer in enumerate(source.layers):
+                copies: list[Tensor] = []
+                for tensor in _state_tensors_for_layer(layer.state):
+                    clone = tensor.detach().clone()
+                    self.partial.append(clone)
+                    copies.append(clone)
+                    self.scope._record_peak()
+                self.cache.update(
+                    recurrent_state=copies[0],
+                    conv_state=tuple(copies[1:]),
+                    layer_idx=index,
+                    offset=source.get_seq_length(),
+                )
+            self.static = tuple(self.partial)
+            self.partial.clear()
+            self._bind(source.get_seq_length())
+            self.scope._validate_cache(self.cache, self.cursor, check_finite=False)
+            self.scope._check_workspace_storage(self)
+            self.stream = torch.cuda.Stream(device=self.scope._weights.device)  # type: ignore[no-untyped-call]
+            self.stream.wait_stream(
+                torch.cuda.current_stream(self.scope._weights.device)
+            )
+            primary: BaseException | None = None
+            try:
+                with torch.no_grad(), torch.cuda.stream(self.stream):
+                    for index in range(3):
+                        self.scope._prepare_forward(f"warmup-{index + 1}", self._warmup)
+                        self._reset_preparation(source)
+                torch.cuda.current_stream(self.scope._weights.device).wait_stream(
+                    self.stream
+                )
+                capture_start = time.perf_counter_ns()
+                capture_row: dict[str, object] = {
+                    "stage": "capture-recording",
+                    "input_tokens": 0,
+                    "status": "attempted",
+                }
+                self.scope._preparation_events.append(capture_row)
+                try:
+                    self._capture()
+                    capture_row["status"] = "completed"
+                finally:
+                    capture_row["wall_ns"] = time.perf_counter_ns() - capture_start
+                # Capture records kernels and mutates Python references/cursors.
+                # Only this explicit replay executes the captured preparation token.
+                self._reset_preparation(source)
+                self.scope._prepare_forward("capture-validation", self._replay)
+            except BaseException as error:
+                primary = error
+                raise
+            finally:
+                try:
+                    self._reset_preparation(source)
+                except BaseException as cleanup:
+                    if primary is not None:
+                        raise BaseExceptionGroup(
+                            "Graph preparation and state reset failed",
+                            [primary, cleanup],
+                        ) from None
+                    raise
+            self.scope._validate_cache(self.cache, self.cursor, check_finite=False)
+            if not all(
+                torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+                for a, b in zip(self.static, _state_tensors(source), strict=True)
+            ):
+                raise CompatibilityError("Preparation did not restore all 96 fields")
+            self.scope._check_workspace_storage(self)
+            self.ready = True
+        except BaseException as error:
+            self.scope._partial_reason = self.scope._partial_reason or (
+                f"Graph preparation failed: {type(error).__name__}; preparation completion is not fully certified"
+            )
+            raise
+        finally:
+            self.scope._preparation_ns += time.perf_counter_ns() - start
+
+    def enter(self, source: Cache) -> None:
+        if self.closed or self.failed or not self.ready:
+            raise StateOwnershipError("Token graph workspace is unavailable")
+        self._restore(source)
+        self.scope._validate_cache(self.cache, self.cursor, check_finite=False)
+        self.scope._check_workspace_storage(self)
+        self.imports += 1
+
+    def step(self, token: int) -> Tensor:
+        assert self.ids is not None
+        self.ids.fill_(token)
+        result = self.scope._account_forward(1, self._replay)
+        self._set_cursor(self.cursor + 1)
+        return result
+
+    def validate_boundary(self) -> None:
+        assert self.state_finite is not None
+        if not bool(self.state_finite.item()):
+            raise CompatibilityError("Nonfinite persistent state")
+        self.scope._validate_cache(self.cache, self.cursor, check_finite=False)
+        self.scope._check_workspace_storage(self)
+
+    def export(self, allocation: _Allocation) -> Tensor:
+        assert self.logits is not None and allocation.cache is not None
+        self.scope._validate_cache(self.cache, self.cursor, check_finite=False)
+        self.scope._check_workspace_storage(self)
+        # Register the durable readout before any state transfer can fail.
+        allocation.logits = self.logits.detach().clone()
+        self.scope._record_peak()
+        for destination, source in zip(
+            _state_tensors(allocation.cache), self.static, strict=True
+        ):
+            destination.copy_(source)
+        allocation.cache._seen_tokens = self.cursor
+        for layer in allocation.cache.layers:
+            layer._seen_tokens = self.cursor
+        self.exports += 1
+        return allocation.logits
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.ready = False
+        failures: list[BaseException] = []
+        try:
+            self.scope._weights.synchronize()
+        except BaseException as error:
+            failures.append(error)
+        if self.graph is not None:
+            try:
+                self.graph.reset()  # type: ignore[no-untyped-call]
+                self.graph = None
+                self.pool = None
+            except BaseException as error:
+                failures.append(_execution_error(error))
+        if self.graph is None:
+            self.cache = None
+            self.static = ()
+            self.partial.clear()
+            self.recurrences.clear()
+            self.ids = self.logits = self.finite = self.state_finite = None
+            self.stream = None
+        self.closed = not failures
+        if failures:
+            raise BaseExceptionGroup("Token graph cleanup failed", failures)
 
 
 class StateBackend:
@@ -446,11 +788,31 @@ class StateBackend:
         self._cuda_allocated: int | None = None
         self._cuda_reserved: int | None = None
         self._shared_weight_bytes = weights.weight_bytes
+        self._use_graph = (
+            token_step
+            and weights.device.type == "cuda"
+            and not weights.provenance.get("test_double", False)
+        )
+        self._graph: _TokenGraph | None = None
+        self._leased = False
+        self._preparation_attempted = 0
+        self._preparation_completed = 0
+        self._preparation_ns = 0
+        self._preparation_reset_ns = 0
+        self._preparation_events: list[dict[str, object]] = []
         weights._scopes.add(self)
+
+    @property
+    def execution_policy(self) -> str:
+        if not self.token_step:
+            return "whole-or-segmented-fla-diagnostic-v1"
+        return TOKEN_GRAPH_POLICY if self._use_graph else "eager-fixed-token-step-v1"
 
     def _register(self, cursor: int) -> _Allocation:
         if self._closed or self._closing:
             raise StateOwnershipError("State scope is closed")
+        if self._leased:
+            raise StateOwnershipError("Token graph workspace already leased")
         handle = StateHandle(self._owner, self._next_serial, cursor)
         self._next_serial += 1
         allocation = _Allocation(handle)
@@ -479,11 +841,16 @@ class StateBackend:
                 yield from allocation.partial
                 if allocation.cache is not None:
                     yield from _state_tensors(allocation.cache)
+            if self._graph is not None:
+                yield from self._graph.tensors()
+
+        def readouts() -> Iterator[Tensor]:
+            yield from (a.logits for a in self._live.values() if a.logits is not None)
+            if self._graph is not None:
+                yield from self._graph.tensors(readout=True)
 
         states = _storage_bytes(tensors())
-        logits = _storage_bytes(
-            a.logits for a in self._live.values() if a.logits is not None
-        )
+        logits = _storage_bytes(readouts())
         return states, logits
 
     def ledger(self) -> MemoryLedger:
@@ -516,6 +883,23 @@ class StateBackend:
             self._attempted_input_tokens,
             self._partial_reason is None,
             self._partial_reason,
+            _storage_bytes(self._graph.tensors())
+            + _storage_bytes(self._graph.tensors(readout=True))
+            if self._graph is not None
+            else 0,
+            int(self._graph.graph is not None) if self._graph is not None else 0,
+            None if self._use_graph else 0,
+            "Graph intermediates are covered by CUDA allocator allocated/reserved peaks; explicit workspace tensors are also included in owned state/readout bytes.",
+            self._input_tokens - self._preparation_completed,
+            self._attempted_input_tokens - self._preparation_attempted,
+            self._preparation_completed,
+            self._preparation_attempted,
+            self._preparation_ns,
+            self._preparation_reset_ns,
+            tuple(dict(event) for event in self._preparation_events),
+            self._graph.imports if self._graph is not None else 0,
+            self._graph.exports if self._graph is not None else 0,
+            self.execution_policy,
         )
 
     def replay(self, tokens: Sequence[int]) -> StateHandle:
@@ -538,7 +922,7 @@ class StateBackend:
         try:
             self._initialize(allocation, parent)
             assert allocation.cache is not None
-            allocation.logits = self._run_tokens(allocation.cache, tokens)
+            allocation.logits = self._run_tokens(allocation, tokens)
             self._record_peak()
             self.validate(allocation.handle, retained_tokens=cursor)
             return allocation.handle
@@ -592,9 +976,16 @@ class StateBackend:
         cache = allocation.cache
         if state.cursor != retained_tokens or retained_tokens <= 0 or cache is None:
             raise CompatibilityError("State cursor differs from retained IDs")
+        self._validate_cache(cache, retained_tokens)
+        if self._graph is not None:
+            self._check_workspace_storage(self._graph)
+
+    def _validate_cache(
+        self, cache: Cache | None, retained_tokens: int, *, check_finite: bool = True
+    ) -> None:
         from fla.models.cache_utils import Cache, FLALayer
 
-        if type(cache) is not Cache or len(cache.layers) != LAYERS:
+        if cache is None or type(cache) is not Cache or len(cache.layers) != LAYERS:
             raise CompatibilityError("Expected the exact pinned Cache and 24 layers")
         if (
             cache._seen_tokens != retained_tokens
@@ -667,7 +1058,7 @@ class StateBackend:
                     or tensor.device != self._weights.device
                     or not tensor.is_contiguous()
                     or tensor.requires_grad
-                    or not bool(torch.isfinite(tensor).all())
+                    or (check_finite and not bool(torch.isfinite(tensor).all()))
                 ):
                     raise CompatibilityError(
                         f"Invalid persistent tensor at layer {index}"
@@ -678,6 +1069,76 @@ class StateBackend:
                 pointers.add(pointer)
             if torch.device(layer.device) != self._weights.device:
                 raise CompatibilityError("Layer device metadata differs")
+
+    def _check_workspace_storage(self, workspace: _TokenGraph) -> None:
+        def pointers(tensors: Iterator[Tensor]) -> set[tuple[str, int]]:
+            return {(str(t.device), t.untyped_storage().data_ptr()) for t in tensors}
+
+        private = pointers(workspace.tensors()) | pointers(
+            workspace.tensors(readout=True)
+        )
+        for scope in self._weights._scopes:
+            for allocation in scope._live.values():
+                durable = pointers(iter(allocation.partial))
+                if allocation.cache is not None:
+                    durable |= pointers(_state_tensors(allocation.cache))
+                if allocation.logits is not None:
+                    durable |= pointers(iter((allocation.logits,)))
+                if private & durable:
+                    raise StateOwnershipError(
+                        "Token graph workspace aliases a durable snapshot"
+                    )
+            other = scope._graph
+            if scope is not self and other is not None:
+                if private & (
+                    pointers(other.tensors()) | pointers(other.tensors(readout=True))
+                ):
+                    raise StateOwnershipError(
+                        "Token graph workspaces alias across scopes"
+                    )
+
+    @contextmanager
+    def _lease(self, allocation: _Allocation, token: int) -> Iterator[_TokenGraph]:
+        self._get(allocation.handle)
+        if self._leased or self._closed or self._closing:
+            raise StateOwnershipError("Token graph workspace already leased or closed")
+        if self._graph is not None and self._graph.failed:
+            raise StateOwnershipError("Failed token graph workspace cannot be reused")
+        if not self._weights.frozen_eval:
+            raise CompatibilityError("Weights must be live, frozen and in eval mode")
+        self._leased = True
+        try:
+            assert allocation.cache is not None
+            self._validate_cache(
+                allocation.cache, allocation.cache.get_seq_length(), check_finite=False
+            )
+            if self._graph is None:
+                self._graph = _TokenGraph(self)
+                self._graph.prepare(allocation.cache, token)
+            self._graph.enter(allocation.cache)
+            yield self._graph
+        except BaseException as error:
+            primary = _execution_error(error)
+            if self._graph is not None:
+                self._graph.failed = True
+                failures: list[BaseException] = []
+                try:
+                    self._record_peak()
+                except BaseException as accounting:
+                    failures.append(accounting)
+                try:
+                    self._graph.close()
+                except BaseException as cleanup:
+                    failures.append(cleanup)
+                if failures:
+                    raise BaseExceptionGroup(
+                        "Token graph operation and cleanup failed", [primary, *failures]
+                    ) from None
+            if primary is not error:
+                raise primary from primary.__cause__
+            raise
+        finally:
+            self._leased = False
 
     def fingerprint(self, state: StateHandle) -> str:
         """Hash content and cursors outside measured execution intervals."""
@@ -734,15 +1195,18 @@ class StateBackend:
             raise StateOwnershipError("Only a fork may consume question tokens")
         answer: list[int] = []
         try:
-            self._advance_scratch(allocation, query.tokens)
-            for index in range(query.max_new_tokens):
-                assert allocation.logits is not None
-                token = int(allocation.logits[0, -1].argmax().item())
-                answer.append(token)
-                self._emitted_tokens += 1
-                if token == 2 or index == query.max_new_tokens - 1:
-                    break
-                self._advance_scratch(allocation, (token,))
+            if self._use_graph:
+                self._answer_graph(allocation, query, answer)
+            else:
+                self._advance_scratch(allocation, query.tokens)
+                for index in range(query.max_new_tokens):
+                    assert allocation.logits is not None
+                    token = int(allocation.logits[0, -1].argmax().item())
+                    answer.append(token)
+                    self._emitted_tokens += 1
+                    if token == 2 or index == query.max_new_tokens - 1:
+                        break
+                    self._advance_scratch(allocation, (token,))
         except BaseException as error:
             if isinstance(error, Exception):
                 raise AnswerError(error, tuple(answer)) from error
@@ -751,6 +1215,35 @@ class StateBackend:
             error.__dict__["partial_tokens"] = tuple(answer)
             raise
         return tuple(answer)
+
+    def _answer_graph(
+        self, allocation: _Allocation, query: Query, answer: list[int]
+    ) -> None:
+        if not query.tokens or any(
+            type(t) is not int or not 0 <= t < 32000 for t in query.tokens
+        ):
+            raise ValueError("Expected nonempty in-vocabulary integer token IDs")
+        if allocation.handle.cursor + len(query.tokens) > 2048:
+            raise ValueError("Execution is bounded to 2048 consumed tokens")
+        with self._lease(allocation, query.tokens[0]) as workspace:
+            for token in query.tokens:
+                workspace.step(token)
+            workspace.validate_boundary()
+            for index in range(query.max_new_tokens):
+                assert workspace.logits is not None
+                token = int(workspace.logits[0, -1].argmax().item())
+                answer.append(token)
+                self._emitted_tokens += 1
+                if token == 2 or index == query.max_new_tokens - 1:
+                    break
+                if workspace.cursor >= 2048:
+                    raise ValueError("Execution is bounded to 2048 consumed tokens")
+                workspace.step(token)
+                workspace.validate_boundary()
+            workspace.export(allocation)
+            object.__setattr__(allocation.handle, "cursor", workspace.cursor)
+            self._record_peak()
+            self.validate(allocation.handle, retained_tokens=workspace.cursor)
 
     def _advance_scratch(
         self, allocation: _Allocation, tokens: tuple[int, ...]
@@ -761,14 +1254,27 @@ class StateBackend:
         if cursor > 2048:
             raise ValueError("Execution is bounded to 2048 consumed tokens")
         assert allocation.cache is not None
-        allocation.logits = self._run_tokens(allocation.cache, tokens)
+        allocation.logits = self._run_tokens(allocation, tokens)
         object.__setattr__(allocation.handle, "cursor", cursor)
         self._record_peak()
         self.validate(allocation.handle, retained_tokens=cursor)
 
-    def _run_tokens(self, cache: Cache, tokens: tuple[int, ...]) -> Tensor:
+    def _run_tokens(self, allocation: _Allocation, tokens: tuple[int, ...]) -> Tensor:
+        cache = allocation.cache
+        assert cache is not None
         if not self.token_step:
             return self._run_forward(cache, tokens)
+        if self._use_graph:
+            if not cache.layers:
+                allocation.logits = self._run_forward(cache, tokens[:1])
+                tokens = tokens[1:]
+                if not tokens:
+                    return allocation.logits
+            with self._lease(allocation, tokens[0]) as workspace:
+                for token in tokens:
+                    workspace.step(token)
+                workspace.validate_boundary()
+                return workspace.export(allocation)
         result: Tensor | None = None
         for token in tokens:
             result = self._run_forward(cache, (token,))
@@ -776,20 +1282,50 @@ class StateBackend:
         return result
 
     def _run_forward(self, cache: Cache, tokens: tuple[int, ...]) -> Tensor:
-        self._attempted_input_tokens += len(tokens)
+        result = self._account_forward(
+            len(tokens), lambda: self._weights._forward(cache, tokens)
+        )
+        cache._seen_tokens = cache.get_seq_length()
+        return result
+
+    def _prepare_forward(self, stage: str, operation: Callable[[], Tensor]) -> Tensor:
+        row: dict[str, object] = {
+            "stage": stage,
+            "input_tokens": 1,
+            "status": "attempted",
+        }
+        self._preparation_events.append(row)
+        start = time.perf_counter_ns()
         try:
-            result = self._weights._forward(cache, tokens)
+            result = self._account_forward(1, operation, preparation=True)
+            row["status"] = "completed"
+            return result
+        finally:
+            row["wall_ns"] = time.perf_counter_ns() - start
+
+    def _account_forward(
+        self, count: int, operation: Callable[[], Tensor], *, preparation: bool = False
+    ) -> Tensor:
+        self._attempted_input_tokens += count
+        if preparation:
+            self._preparation_attempted += count
+        try:
+            result = operation()
         except BaseException as error:
-            self._partial_reason = f"Forward failed after an unknown subset of {len(tokens)} tokens: {type(error).__name__}"
+            primary = _execution_error(error)
+            self._partial_reason = f"{'Preparation' if preparation else 'Forward'} failed after an unknown subset of {count} tokens: {type(error).__name__}"
             try:
                 self._record_peak()
             except BaseException as accounting:
                 raise BaseExceptionGroup(
-                    "Forward and failure accounting failed", [error, accounting]
+                    "Forward and failure accounting failed", [primary, accounting]
                 ) from None
+            if primary is not error:
+                raise primary from primary.__cause__
             raise
-        cache._seen_tokens = cache.get_seq_length()
-        self._input_tokens += len(tokens)
+        self._input_tokens += count
+        if preparation:
+            self._preparation_completed += count
         return result
 
     def _cleanup_failed(self, allocation: _Allocation, primary: BaseException) -> None:
@@ -805,6 +1341,8 @@ class StateBackend:
             raise StateOwnershipError("Cannot release a foreign handle")
         if state._serial in self._released:
             return
+        if self._leased:
+            raise StateOwnershipError("Cannot release state during a token graph lease")
         allocation = self._get(state, for_release=True)
         self._dispose(allocation)
         del self._live[state._serial]
@@ -818,12 +1356,19 @@ class StateBackend:
     def close(self) -> None:
         if self._closed:
             return
+        if self._leased:
+            raise StateOwnershipError("Cannot close a leased token graph workspace")
         self._closing = True
         failures: list[BaseException] = []
         try:
             self.ledger()
         except BaseException as error:
             failures.append(error)
+        if self._graph is not None:
+            try:
+                self._graph.close()
+            except BaseException as error:
+                failures.append(error)
         for allocation in tuple(self._live.values()):
             try:
                 self.release(allocation.handle)
@@ -833,7 +1378,7 @@ class StateBackend:
             self.ledger()
         except BaseException as error:
             failures.append(error)
-        if not self._live:
+        if not self._live and (self._graph is None or self._graph.closed):
             self._closed = True
             self._weights._scopes.discard(self)
         if failures:
