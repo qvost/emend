@@ -14,8 +14,8 @@ The coordinator reviews evidence, integrates separate contributions and pushes v
 | Replay | One complete replay-only study | Answers, accepted revisions, failures, partial costs, skipped events and teardown evidence | Real CUDA smoke passed operational checks; timer and grouped-error cleanup checks pass |
 | Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Original attempt reached the resource deadline; partial evidence retained, task quality unresolved |
 | Execution recovery | Exact token execution under the unchanged assay limits | Eager/graph equality, private workspace ownership, complete costs and refreshed source evidence | [Long parity remains failed and the queue probe supplies no resource case](../docs/execution-recovery.md); complete CUDA gates and assay fit remain unresolved |
-| Exact snapshots | Reuse canonical revisions with independent scope storage | Causal demand, complete ownership and physical costs, independent recomputation and unchanged scientific gates | [Plan 006](006-exact-snapshot-reuse.md) scalar construction accepted; [Plan 008](008-cpu-snapshot-tensors.md) CPU copier passed review and 50 focused tests; [Plan 010](010-canonical-replay-origin.md) replay provenance passed review and focused checks; [Plan 013](013-cpu-snapshot-runtime.md) CPU runtime design passed review; implementation and scientific gates remain pending |
-| Artifact encoding and storage | Preserve exact artifact bytes within explicit stored and decoded limits | Bounded decoding, integrity rejection, complete bounded inventory, no-overwrite publication and retained failure evidence | [Plan 007](007-bounded-artifact-codec.md) codec, [Plan 009](009-bounded-artifact-store.md) private store and [Plan 011](011-read-persisted-artifacts.md) persisted reader passed independent review and focused checks; [Plan 012](012-encoded-study-publication.md) caller migration design passed review; implementation remains pending |
+| Exact snapshots | Reuse canonical revisions with independent scope storage | Causal demand, complete ownership and physical costs, independent recomputation and unchanged scientific gates | [Plan 013](013-cpu-snapshot-runtime.md) CPU save/materialize implementation passed independent review, 50 focused backend cases and 63 copier cases, pushed at `9500482`; [Plan 014](014-causal-cpu-snapshot-runtime.md) causal CPU caller design passed independent review and awaits implementation; scientific gates remain pending |
+| Artifact encoding and storage | Preserve exact artifact bytes within explicit stored and decoded limits | Bounded decoding, integrity rejection, complete bounded inventory, no-overwrite publication and retained failure evidence | [Plan 012](012-encoded-study-publication.md) encoded publication and actual legacy/v2 assay reading passed independent review and 511 focused cases, pushed at `2423991`; complete future failure-output fit remains unresolved |
 | Representation | Oracle correction capacity and usable gradients | Recurrent and convolution corrections, query fidelity and measured resource use | Pending usable task ability and a reviewed resource decision |
 | Learned comparison | Factual descriptors and joint, additive and pooled repairs | Matched observations and budgets, tuned replay comparison, complete workload costs | Pending representation and resource evidence |
 | Closeout | Reproducible commands and supported research conclusions | Improvement review, prose review, clean checks and remote milestone commits | Continuous |
@@ -168,19 +168,35 @@ checks passed. Writer code and all prior test definitions remain unchanged.
 Study and assay integration, complete failure retention and scientific gates
 remain pending.
 
-Plan 012 specifies encoded study reports, raw bootstrap files and an explicit
-index version, together with legacy reading through the actual assay inspector.
-Its design review corrected lexical-path and inventory-cleanup gaps. The
-rechecked plan has no remaining review blocker. Implementation must retain
-complete in-memory failures and physical file charges. A published index
-alone cannot certify final descriptor closure, and no universal failure-output
-bound or future assay fit is claimed.
+Plan 012 publishes encoded study reports, raw bootstrap files and an explicit
+index version, with legacy and version-two reading through the actual assay
+inspector. Independent implementation review found skipped outer inventory,
+early symlink following and an uncategorized deeply nested index. The corrected
+reader verifies every outer physical entry through bounded no-follow reads,
+checks global role/path uniqueness and retains the structural error cause.
+Coordinator checks passed all 511 cases in the four changed test modules,
+strict typing of all eight files, Ruff, formatting and whitespace. Staged bytes
+matched the independently reviewed files before the normal push at `2423991`.
+Complete in-memory failures and physical file charges remain retained. An index
+cannot certify final descriptor closure, and no universal failure-output bound
+or future assay fit follows from this source milestone.
 
-Plan 013 specifies explicit CPU snapshot save and materialize operations using
-the existing copier and canonical origins. Its reviewed design registers
-pending storage before copy, retains source leases, checks ownership transfer
-and preserves cumulative costs. Implementation, causal lookup orchestration,
-CUDA support and scientific gates remain pending.
+Plan 013 implements explicit CPU snapshot save and materialize operations using
+the existing copier and canonical origins. It registers pending storage before
+copy, retains source leases, checks ownership transfer and preserves cumulative
+costs. Independent review found grouped error leaves collapsed in copy ledgers.
+The correction retains every ordered leaf and repeated occurrence. Coordinator
+checks passed 50 selected backend cases, with 112 deselected, and all 63 copier
+cases, plus strict typing, Ruff, formatting and whitespace. The normal push at
+`9500482` matched the reviewed file hashes. CUDA support, independent canonical
+recomputation and scientific gates remain pending.
+
+Plan 014 proposes a private CPU context that reuses the existing treatment loop
+across independent scopes. Two independent design reviews found and corrected
+a missing context-wide timing requirement. The rechecked design has no remaining
+blocker. First-demand key publication, observation behavior and physical
+accounting need focused implementation proof before persisted assay integration
+or a separately reviewed CUDA release.
 
 ## Findings considered and rejected
 
