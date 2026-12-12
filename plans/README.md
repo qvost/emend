@@ -14,7 +14,7 @@ The coordinator reviews evidence, integrates separate contributions and pushes v
 | Replay | One complete replay-only study | Answers, accepted revisions, failures, partial costs, skipped events and teardown evidence | Real CUDA smoke passed operational checks; timer and grouped-error cleanup checks pass |
 | Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Original attempt reached the resource deadline; partial evidence retained, task quality unresolved |
 | Execution recovery | Exact token execution under the unchanged assay limits | Eager/graph equality, private workspace ownership, complete costs and refreshed source evidence | [Long parity remains failed and the queue probe supplies no resource case](../docs/execution-recovery.md); complete CUDA gates and assay fit remain unresolved |
-| Exact snapshots | Reuse canonical revisions with independent scope storage | Causal demand, complete ownership and physical costs, independent recomputation and unchanged scientific gates | [Plan 013](013-cpu-snapshot-runtime.md) CPU save/materialize implementation passed independent review, 50 focused backend cases and 63 copier cases, pushed at `9500482`; [Plan 014](014-causal-cpu-snapshot-runtime.md) causal CPU caller design passed independent review and awaits implementation; scientific gates remain pending |
+| Exact snapshots | Reuse canonical revisions with independent scope storage | Causal demand, complete ownership and physical costs, independent recomputation and unchanged scientific gates | [Plan 014](014-causal-cpu-snapshot-runtime.md) in-memory CPU caller passed independent review, 71 CPU controls, 133 core controls and three focused backend cleanup controls, pushed at `548e7f7`; scientific gates remain pending |
 | Artifact encoding and storage | Preserve exact artifact bytes within explicit stored and decoded limits | Bounded decoding, integrity rejection, complete bounded inventory, no-overwrite publication and retained failure evidence | [Plan 012](012-encoded-study-publication.md) encoded publication and actual legacy/v2 assay reading passed independent review and 511 focused cases, pushed at `2423991`; complete future failure-output fit remains unresolved |
 | Representation | Oracle correction capacity and usable gradients | Recurrent and convolution corrections, query fidelity and measured resource use | Pending usable task ability and a reviewed resource decision |
 | Learned comparison | Factual descriptors and joint, additive and pooled repairs | Matched observations and budgets, tuned replay comparison, complete workload costs | Pending representation and resource evidence |
@@ -191,13 +191,19 @@ cases, plus strict typing, Ruff, formatting and whitespace. The normal push at
 `9500482` matched the reviewed file hashes. CUDA support, independent canonical
 recomputation and scientific gates remain pending.
 
-Plan 014 proposes a private CPU context that reuses the existing treatment loop
-across independent scopes. Two independent design reviews found and corrected
-a missing context-wide timing requirement. The rechecked design has no remaining
-blocker. Its five-file implementation is assigned to one isolated worker.
-First-demand key publication, observation behavior and physical accounting need
-focused implementation proof before persisted assay integration or a separately
-reviewed CUDA release.
+Plan 014 implements a private in-memory CPU context through the existing treatment
+loop across independent scopes. Independent review found two defects. A changed
+device setting blocked scope disposal, and interrupted publication changed a
+failed attempted request to skipped. The corrections dispose admitted actual CPU
+storage without a device query and preserve failed hit/miss classification.
+Final independent review approved all five files. Coordinator checks passed 71
+CPU controls, 133 core controls and three focused backend cleanup controls,
+strict five-file typing, Ruff, formatting and exact legacy dataclass, policy and
+manifest comparisons. Optional pytest retained one cache configuration warning.
+The normal push at `548e7f7` matched every reviewed file hash. This establishes
+CPU storage diagnostics only. Unavailable final accounting remains failed with
+physical closure unverified, even after safe disposal. CUDA, persistence, assay
+integration and scientific gates remain pending.
 
 The [CPU persistence requirements](research/cpu-persistence-v15.md) specify a
 separate diagnostic schema, complete identity bindings and dedicated snapshot
@@ -206,6 +212,12 @@ requirements against current source. Six disposable core-only byte fixtures
 confirmed the formed-payload storage formula at the exact allowance and one byte
 below it. This establishes no CPU persistence implementation, pre-execution
 complete failure-output bound, whole-assay fit or scientific gate.
+
+[Plan 015](015-cpu-diagnostic-persistence.md) specifies separate diagnostic
+manifest, report and index formats, a standard-library reader and exact local
+reservation from complete formed bytes. It preserves failed runtime shapes and
+excludes model execution, legacy caller changes and scientific admission. Its
+design passed independent review. Implementation has not started.
 
 ## Findings considered and rejected
 
