@@ -258,6 +258,15 @@ Independent design review approved the single new optional test module.
 Implementation acceptance, real-model parity, CUDA and scientific gates remain
 pending. Existing production files and test fixtures remain unchanged.
 
+[Plan 019](019-snapshot-workspace-storage.md) specifies storage checks before
+snapshot copies and workspace restoration or export. One ownership enumeration
+covers shared parameters and buffers, ordinary and partial allocations, saved
+snapshots, pending copies, handoffs and other workspaces. Independent design
+review approved the three-file CPU scope after adding immutable weight storage
+and explicit empty-interval handling. Plan 018 must reach a source-bound terminal
+delivery before production integration. Implementation and scientific gates
+remain pending. CPU admission and graph execution policy remain unchanged.
+
 ## Findings considered and rejected
 
 - A public serving API, UI and backend registry remain outside the accepted first research scope.
