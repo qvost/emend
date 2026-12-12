@@ -1188,3 +1188,41 @@ def test_primary_answer_error_precedes_persistent_timer_cleanup_errors(
     assert weights.scopes[0].calls["close"] == 1
     assert all(state.released for state in weights.scopes[0].states)
     assert report.artifacts.is_file()
+
+
+def test_parent_deadline_checks_operation_boundaries_and_never_block_cleanup(
+    tmp_path: Path, source: SealedSource
+) -> None:
+    weights = Weights(source)
+    workload = Workload(
+        (Ask(source.base, Query("q", (3,), 2)), Ask(source.base, Query("q", (3,), 2)))
+    )
+    plan = plan_for(tmp_path, source, workload)
+    expired_calls = 0
+
+    def boundary() -> None:
+        nonlocal expired_calls
+        if weights.scopes and weights.scopes[0].emitted:
+            expired_calls += 1
+            raise s._Failure("budget", "parent deadline exceeded")
+
+    report = s._run_study_with_weights(
+        source=source,
+        workload=workload,
+        plan=plan,
+        methods=(FullReplay(),),
+        weights=weights,
+        attestation=s._attest(weights, plan.execution),
+        check_boundary=boundary,
+    )
+    assert expired_calls == 1
+    treatment = report.treatments[0]
+    assert treatment.events[0].error.stage == "ask.answer.boundary"
+    assert treatment.events[0].error.kind == "budget"
+    assert treatment.events[0].answer.tokens == (6, 2)
+    assert treatment.events[0].answer.output_status == "complete"
+    assert treatment.events[1].outcome == "skipped"
+    assert treatment.teardown_complete and weights.scopes[0].closed
+    assert all(state.released for state in weights.scopes[0].states)
+    assert not weights.closed
+    weights.close()

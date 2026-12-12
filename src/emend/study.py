@@ -715,9 +715,15 @@ _T = TypeVar("_T")
 
 
 class _Recorder:
-    def __init__(self, plan: StudyPlan, weights: _Weights | None = None) -> None:
+    def __init__(
+        self,
+        plan: StudyPlan,
+        weights: _Weights | None = None,
+        check_boundary: Callable[[], None] | None = None,
+    ) -> None:
         self.plan = plan
         self.weights = weights
+        self.check_boundary = check_boundary
         self.backend: _StateBackend | None = None
         self.token_offset = 0
         self.attempts: list[_Attempt] = []
@@ -751,6 +757,8 @@ class _Recorder:
         before: _Memory | None = None
         value: _T | None = None
         try:
+            if self.check_boundary is not None and not cleanup:
+                self.check_boundary()
             if self.weights is not None:
                 self.weights.synchronize()
             before = _memory(self.backend) if self.backend is not None else None
@@ -768,6 +776,11 @@ class _Recorder:
                 self.weights.synchronize()
         except BaseException as error:
             errors.extend(_errors(error, stage + ".synchronize"))
+        if self.check_boundary is not None and not cleanup:
+            try:
+                self.check_boundary()
+            except BaseException as error:
+                errors.extend(_errors(error, stage + ".boundary"))
         cost, failures = _safe_finish(
             replace(start, memory=before) if start is not None else None,
             stage,
@@ -814,10 +827,14 @@ class _TreatmentRuntime:
     """Own one original anchor and independent accepted, candidate and query states."""
 
     def __init__(
-        self, source: SealedSource, plan: StudyPlan, weights: _Weights
+        self,
+        source: SealedSource,
+        plan: StudyPlan,
+        weights: _Weights,
+        check_boundary: Callable[[], None] | None = None,
     ) -> None:
         self.source, self.plan, self.weights = source, plan, weights
-        self.recorder = _Recorder(plan, weights)
+        self.recorder = _Recorder(plan, weights, check_boundary)
         self._backend: _StateBackend | None = None
         self._method: _BoundReplay | None = None
         self._owned: list[_State] = []
@@ -1196,8 +1213,9 @@ def _run_treatment(
     plan: StudyPlan,
     weights: _Weights,
     token_offset: int = 0,
+    check_boundary: Callable[[], None] | None = None,
 ) -> tuple[_TreatmentResult, bool]:
-    runtime = _TreatmentRuntime(source, plan, weights)
+    runtime = _TreatmentRuntime(source, plan, weights, check_boundary)
     runtime.recorder.token_offset = token_offset
     events: list[_EventResult] = []
     primary: _Error | None = None
@@ -1568,6 +1586,7 @@ def _run_study_with_weights(
     methods: tuple[FullReplay, ...],
     weights: _Weights,
     attestation: bytes,
+    check_boundary: Callable[[], None] | None = None,
 ) -> StudyReport:
     """Run fresh treatment scopes under an assay's attested shared weights.
 
@@ -1604,6 +1623,7 @@ def _run_study_with_weights(
         methods=methods,
         borrowed=weights,
         attestation=attestation,
+        check_boundary=check_boundary,
     )
 
 
@@ -1615,6 +1635,7 @@ def _execute_study(
     methods: tuple[FullReplay, ...],
     borrowed: _Weights | None = None,
     attestation: bytes | None = None,
+    check_boundary: Callable[[], None] | None = None,
 ) -> StudyReport:
     output, manifest = _admit(source, workload, plan, methods)
     try:
@@ -1669,7 +1690,14 @@ def _execute_study(
                 continue
             assert weights is not None
             result, unsafe = _run_treatment(
-                identity, method, source, workload, plan, weights, attempted_total
+                identity,
+                method,
+                source,
+                workload,
+                plan,
+                weights,
+                attempted_total,
+                check_boundary,
             )
             results.append(result)
             if result.teardown_cost.memory is not None:
