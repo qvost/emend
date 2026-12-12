@@ -659,6 +659,46 @@ def test_report_adapter_close_and_multiple_release_errors(
     assert all(state.released for state in weights.scopes[0].states)
 
 
+def test_method_close_error_precedes_later_teardown_timer_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: SealedSource
+) -> None:
+    class BadClose(_BoundReplay):
+        def close(self) -> None:
+            raise Fault("method-close")
+
+    finish = s._finish
+    tripped = False
+
+    def broken_finish(
+        mark: s._Mark,
+        window: str,
+        backend: s._StateBackend | None = None,
+        *,
+        partial: bool = False,
+    ) -> s.RuntimeCost:
+        nonlocal tripped
+        if window == "teardown" and not tripped:
+            tripped = True
+            raise Fault("timer-last")
+        return finish(mark, window, backend, partial=partial)
+
+    monkeypatch.setattr(s, "_bind_method", lambda _: BadClose())
+    monkeypatch.setattr(s, "_finish", broken_finish)
+    weights = Weights(source)
+    report = run(monkeypatch, tmp_path, source, Workload(()), weights, methods=2)
+    treatment = report.treatments[0]
+    assert report.primary_error.kind == treatment.primary_error.kind == "method-close"
+    assert [(error.kind, error.stage) for error in treatment.cleanup_errors] == [
+        ("method-close", "teardown.method"),
+        ("timer-last", "teardown.accounting"),
+    ]
+    assert report.treatments[1].status == "skipped"
+    assert not treatment.teardown_complete
+    assert weights.closed and weights.scopes[0].closed
+    assert weights.scopes[0].calls["close"] == 1
+    assert all(state.released for state in weights.scopes[0].states)
+
+
 @pytest.mark.parametrize(
     "failure", ["config", "environment", "numerical", "frozen", "startup"]
 )

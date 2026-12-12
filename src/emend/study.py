@@ -1222,7 +1222,7 @@ def _run_treatment(
     cleanup: tuple[_Error, ...] = ()
     setup_ok = False
     setup_attempts: tuple[_Attempt, ...] = ()
-    boundary_errors: list[_Error] = []
+    final_errors: list[_Error] = []
     workload_cost = _unmeasured("workload", "factual read was not reached")
     teardown = _unmeasured("teardown", "teardown not reached")
     close_errors: tuple[_Error, ...] = ()
@@ -1263,9 +1263,9 @@ def _run_treatment(
             workload_cost, failures = _safe_finish(
                 runtime.workload_mark, "workload", backend, partial=primary is not None
             )
-            boundary_errors.extend(failures)
+            final_errors.extend(failures)
         mark, failures = _safe_begin(backend, "teardown")
-        boundary_errors.extend(failures)
+        final_errors.extend(failures)
         before_close = len(runtime.recorder.attempts)
         try:
             close_errors = runtime.close()
@@ -1278,15 +1278,14 @@ def _run_treatment(
                     backend.close()
                 except BaseException as secondary:
                     close_errors += _errors(secondary, "teardown.emergency-scope")
+        final_errors.extend(close_errors)
         teardown, failures = _safe_finish(
             mark, "teardown", backend, partial=bool(close_errors)
         )
-        boundary_errors.extend(failures)
-    if boundary_errors and primary is None:
-        primary = boundary_errors[0]
-    if primary is None and close_errors:
-        primary = close_errors[0]
-    cleanup += (*boundary_errors, *close_errors)
+        final_errors.extend(failures)
+    if final_errors and primary is None:
+        primary = final_errors[0]
+    cleanup += tuple(final_errors)
     attempts = tuple(runtime.recorder.attempts[before_close:])
     result = _TreatmentResult(
         identity,
@@ -1294,7 +1293,7 @@ def _run_treatment(
         runtime.revision.id if runtime.revision else None,
         workload_complete,
         not close_errors
-        and not any(e.stage.startswith("teardown") for e in boundary_errors),
+        and not any(e.stage.startswith("teardown") for e in final_errors),
         "failed" if primary else "complete",
         setup_attempts,
         attempts,
