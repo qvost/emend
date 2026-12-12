@@ -5,6 +5,15 @@ description = "Exact sealed sources and cumulative record deletions."
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+model = [
+    "flash-linear-attention[cuda]; python_version == '3.11' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "torch==2.7.1+cu128; python_version == '3.11' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "triton==3.3.1; python_version == '3.11' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "transformers==5.6.2; python_version == '3.11' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "safetensors>=0.4.3; python_version == '3.11' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+
 [build-system]
 requires = ["uv_build==0.13.10"]
 build-backend = "uv_build"
@@ -14,6 +23,15 @@ dev = ["mypy>=1.15", "pytest>=8", "ruff>=0.11"]
 
 [tool.uv]
 cache-dir = ".cache/uv"
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+flash-linear-attention = { git = "https://github.com/fla-org/flash-linear-attention.git", rev = "fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -31,3 +49,13 @@ select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
 python_version = "3.11"
 strict = true
 cache_dir = ".cache/mypy"
+# Check optional tensor code explicitly in the model environment.
+exclude = ["src/emend/backend\\.py$", "tests/test_backend\\.py$"]
+
+[[tool.mypy.overrides]]
+module = "emend.backend"
+follow_imports = "skip"
+
+[[tool.mypy.overrides]]
+module = ["fla.*", "safetensors.*", "tokenizers.*"]
+ignore_missing_imports = true
