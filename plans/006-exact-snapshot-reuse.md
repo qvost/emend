@@ -261,3 +261,33 @@ reserve, or an inability to distinguish represented inputs from physical work.
 Return concrete evidence to the coordinator. Do not widen this scope to make
 construction pass. Later snapshot reuse must not be claimed as full replay
 throughput or a learned-method advantage.
+
+## Construction reviewed on 12 December 2026
+
+The scalar construction closed at root `02d9f82b7a20ef71e342cd4d7b828503de1c008f`.
+The coordinator read all five scripts and independently rehashed 509 distinct
+identities. All 423 prior files and their 63,985,725 bytes remain unchanged.
+The new 48 files occupy 422,179 bytes. Complete retained inventory now contains
+471 files and 64,407,904 bytes. The independent reader inspection exited zero.
+
+Final controls pass 25 acceptance and 40 rejection cases. They cover completed
+copy work followed by observation failure, allocation before copying, truthful
+shared-close failures, no-op requests and unopened evaluation. They also cover
+all four prior segmented defects. Three additional review findings were fixed
+before sealing. The terminal now bounds encoded Unicode errors and counts
+nested terminal files. Failed answers cannot consume a 128th feedback input
+at the 128-emission bound. Coordinator read-only controls verified those fixes.
+
+The complete scalar reservation is 65,108,029 bytes, including every prior file,
+the full construction allowance, two 262,144-byte reports, two 32,768-byte logs
+and an 8,192-byte terminal. This leaves 2,000,835 bytes below the fixed artifact
+ceiling. The package explicitly establishes no future full runtime report bound.
+
+The immutable package is `artifacts/backend/exact-snapshot-policy-v1` in the
+backend owner's worktree. Its binding SHA-256 is
+`c000a87c5f67a573e92b9812b1262d73b7bc67ad872ed8444481c19fcb99e33b`.
+Its seal SHA-256 is
+`e6757c65a8919f85502d93f1b7442869511934f2605a3d8f1b7fc6b33faff288`.
+The coordinator audit is `.cache/coordinator/exact-snapshot-review-v11-001/`.
+No scientific gate passed. [Plan 008](008-cpu-snapshot-tensors.md) defines the
+next separately bounded CPU tensor implementation. No model command follows.

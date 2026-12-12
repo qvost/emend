@@ -14,7 +14,7 @@ The coordinator reviews evidence, integrates separate contributions and pushes v
 | Replay | One complete replay-only study | Answers, accepted revisions, failures, partial costs, skipped events and teardown evidence | Real CUDA smoke passed operational checks; timer and grouped-error cleanup checks pass |
 | Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Original attempt reached the resource deadline; partial evidence retained, task quality unresolved |
 | Execution recovery | Exact token execution under the unchanged assay limits | Eager/graph equality, private workspace ownership, complete costs and refreshed source evidence | [Long parity remains failed and the queue probe supplies no resource case](../docs/execution-recovery.md); complete CUDA gates and assay fit remain unresolved |
-| Exact snapshots | Reuse canonical revisions with independent scope storage | Causal demand, complete ownership and physical costs, independent recomputation and unchanged scientific gates | [Plan 006](006-exact-snapshot-reuse.md) reviewed for contract and scalar construction only; no tensor implementation or runtime result |
+| Exact snapshots | Reuse canonical revisions with independent scope storage | Causal demand, complete ownership and physical costs, independent recomputation and unchanged scientific gates | [Plan 006](006-exact-snapshot-reuse.md) scalar construction accepted; [Plan 008](008-cpu-snapshot-tensors.md) permits a separate CPU tensor copier, with no runtime result |
 | Artifact encoding | Preserve exact artifact bytes within explicit stored and decoded limits | Bounded decoding, integrity rejection and a sealed-artifact roundtrip | [Plan 007](007-bounded-artifact-codec.md) passed independent review and focused checks; reader and writer integration remains pending |
 | Representation | Oracle correction capacity and usable gradients | Recurrent and convolution corrections, query fidelity and measured resource use | Pending usable task ability and a reviewed resource decision |
 | Learned comparison | Factual descriptors and joint, additive and pooled repairs | Matched observations and budgets, tuned replay comparison, complete workload costs | Pending representation and resource evidence |
@@ -123,6 +123,14 @@ checks passed all 85 focused tests, lint, formatting and strict typing. A sealed
 without changing the original file. Existing readers and writers still use
 their current formats. Complete future capacity and scientific gates remain
 unresolved.
+
+The exact snapshot scalar construction passed its final reader inspection and
+independent audit of 509 distinct identities. All 423 prior files remain intact.
+Final controls passed 25 acceptance and 40 rejection cases after publication
+and answer-bound corrections. The complete retained inventory is 471 files and
+64,407,904 bytes. Its scalar reservation fits, while a future runtime report
+bound remains unresolved. The next two-file CPU copier must verify actual
+tensor ownership and failure retention before runtime integration.
 
 ## Findings considered and rejected
 

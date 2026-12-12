@@ -219,11 +219,31 @@ or justify later hits. Calibration stopping must leave evaluation unopened.
 Four snapshots would retain 103,022,592 field bytes before readouts and metadata.
 No snapshot implementation, measured time or resource fit exists yet.
 
-The reviewed next unit is compact contract and scalar construction. It must
-preserve every prior file and prove its own report and failure-publication
-capacity. Its reader and publisher must cover the four gaps found above.
-Later tensor implementation, canonical admission and model execution require
-separate reviewed evidence and release.
+The compact scalar construction is now closed and immutable at root
+`02d9f82b7a20ef71e342cd4d7b828503de1c008f`. All 25 acceptance controls and 40
+rejection controls passed. The coordinator independently rehashed 509 distinct
+identities and accepted the final reader inspection. Every one of the 423 prior
+files remains unchanged. The new 48-file directory occupies 422,179 bytes,
+bringing complete retained artifacts to 471 files and 64,407,904 bytes.
+
+The new reader and publisher cover the four segmented defects. Independent
+review also found three new boundaries before sealing. The corrected terminal
+fallback bounds encoded Unicode error bytes, retains nested terminal files in
+inventory and rejects a 128th feedback input at 128 emissions. Separate
+coordinator controls reproduced those corrections without running the writers.
+
+Reserving the entire 524,288-byte construction allowance, two 262,144-byte
+report versions, two 32,768-byte logs and an 8,192-byte terminal totals
+65,108,029 bytes with every prior file retained. This scalar allocation fits
+the fixed ceiling with 2,000,835 bytes remaining. It does not bound a future
+runtime report or its grouped errors, prerequisite growth or full assay work.
+
+[Plan 008](../plans/008-cpu-snapshot-tensors.md) next permits a two-file CPU
+tensor copier and focused tests with actual pinned cache objects. Copies must
+remain unavailable until completion, validation and post-operation observation
+succeed. Uncertain copies retain source leases and destination storage. No
+tensor result, canonical admission or model release follows from the scalar
+construction.
 
 ## Existing efficient-policy diagnostic
 
@@ -305,6 +325,10 @@ part of the source repository.
 | `segmented-replay-policy-v1/seal.json` | `ca867a4896ebd73a0abbeb0a4c8b3948f41927c7679bb3c782a231241243693e` |
 | `segmented-replay-policy-v1/closeout.json` | `4ae4a97d66189e1f8948fc32b6efb590260453ac1bfb9cb86a623ae7e49d822e` |
 | `segmented-replay-policy-v1/scalar-checks-002.json` | `039ee7a37e580b7878cb83b740bcc9f86252c17d496683aa4f41e9bef41a3dbf` |
+| `exact-snapshot-policy-v1/binding.json` | `c000a87c5f67a573e92b9812b1262d73b7bc67ad872ed8444481c19fcb99e33b` |
+| `exact-snapshot-policy-v1/seal.json` | `e6757c65a8919f85502d93f1b7442869511934f2605a3d8f1b7fc6b33faff288` |
+| `exact-snapshot-policy-v1/closeout.json` | `0e7ac5e857dc663bc6ec561db294fd21f084030af9857b364744963176e36212` |
+| `exact-snapshot-policy-v1/checks-004.json` | `96c3ade272181969c519ed68611817d5480b477f3222529b3064505c1fafe79b` |
 
 The coordinator audited 328 artifact identities, the component comparisons,
 resource bounds and fresh process absence. The separate scalar audit remains
@@ -320,6 +344,9 @@ commands remain in the queue directory's `commands-001.json`,
 The segmented construction and defect reproductions remain under
 `.cache/coordinator/segmented-review-v11-001/`. The independent snapshot count
 extraction remains under `.cache/coordinator/exact-snapshot-v11-001/`.
+The final exact snapshot scalar audit and correction checks remain under
+`.cache/coordinator/exact-snapshot-review-v11-001/`. Source documentation may
+advance after that closed audit. Its scientific artifacts remain unchanged.
 
 ## Remaining gates
 
