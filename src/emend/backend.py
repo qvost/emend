@@ -604,7 +604,11 @@ class _TokenGraph:
                                 self._body()
                         except BaseException as error:
                             failures.append(error)
-                    # Register the pool before stream restoration or synchronization.
+                except BaseException as error:
+                    failures.append(error)
+                try:
+                    # Inner stream restoration may fail after capture succeeds.
+                    # Retain an exposed pool before outer stream cleanup too.
                     pool = graph.pool()  # type: ignore[no-untyped-call]
                     if validation:
                         self.state_pool = pool

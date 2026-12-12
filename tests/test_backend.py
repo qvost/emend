@@ -1745,7 +1745,7 @@ def test_actual_capture_body_failure_keeps_graph_registered_until_reset(
     weights.close()
 
 
-@pytest.mark.parametrize("failure", ["begin", "body", "interrupt", "restore"])
+@pytest.mark.parametrize("failure", ["begin", "body", "interrupt", "restore", "pool"])
 @pytest.mark.parametrize("validation", [False, True])
 def test_actual_graph_context_preserves_capture_errors_and_restores_stream(
     monkeypatch: pytest.MonkeyPatch,
@@ -1764,6 +1764,7 @@ def test_actual_graph_context_preserves_capture_errors_and_restores_stream(
     begin_error = RuntimeError("Capture begin")
     end_error = RuntimeError("Capture end")
     restore_error = RuntimeError("Stream restore")
+    pool_error = RuntimeError("Pool query")
     calls: list[str] = []
 
     @contextmanager
@@ -1792,6 +1793,11 @@ def test_actual_graph_context_preserves_capture_errors_and_restores_stream(
             calls.append("end")
             raise end_error
 
+        def pool(self) -> tuple[int, int]:
+            if failure == "pool":
+                raise pool_error
+            return (id(self), 0)
+
     def fail_body() -> Never:
         calls.append("body")
         raise primary
@@ -1811,6 +1817,8 @@ def test_actual_graph_context_preserves_capture_errors_and_restores_stream(
         if failure == "begin"
         else (primary, end_error, restore_error)
         if failure == "restore"
+        else (primary, end_error, pool_error)
+        if failure == "pool"
         else (primary, end_error)
     )
     assert tuple(_leaves(caught.value)) == expected
@@ -1825,7 +1833,9 @@ def test_actual_graph_context_preserves_capture_errors_and_restores_stream(
 
 
 @pytest.mark.parametrize("validation", [False, True])
-@pytest.mark.parametrize("failure", ["restore", "synchronize"])
+@pytest.mark.parametrize(
+    "failure", ["inner-restore", "inner-and-outer", "restore", "synchronize"]
+)
 def test_capture_registers_pool_before_fallible_stream_cleanup(
     monkeypatch: pytest.MonkeyPatch,
     validation: bool,
@@ -1838,8 +1848,13 @@ def test_capture_registers_pool_before_fallible_stream_cleanup(
     original_stream = _HostStream()
     current = original_stream
     primary = RuntimeError(f"Injected capture stream {failure}")
+    outer_error = RuntimeError("Injected outer stream restore")
+    reset_error = RuntimeError("Injected graph reset")
     pool = (id(workspace), int(validation))
     resets: list[bool] = []
+    workspace.ids = torch.ones(1, dtype=torch.long)
+    workspace.static = (torch.ones(1),)
+    buffers = tuple(workspace.tensors())
 
     def check_registration() -> None:
         assert (workspace.state_graph if validation else workspace.graph) is not None
@@ -1864,10 +1879,17 @@ def test_capture_registers_pool_before_fallible_stream_cleanup(
             yield
         finally:
             current = previous
+            if previous is capture_stream and failure in (
+                "inner-restore",
+                "inner-and-outer",
+            ):
+                raise primary
             if previous is original_stream:
                 check_registration()
                 if failure == "restore":
                     raise primary
+                if failure == "inner-and-outer":
+                    raise outer_error
 
     class CaptureGraph:
         def capture_begin(self, **kwargs: object) -> None:
@@ -1884,6 +1906,8 @@ def test_capture_registers_pool_before_fallible_stream_cleanup(
         def reset(self) -> None:
             check_registration()
             resets.append(True)
+            if failure in ("inner-restore", "inner-and-outer") and len(resets) == 1:
+                raise reset_error
 
     monkeypatch.setattr(torch.cuda.graph, "default_capture_stream", capture_stream)
     monkeypatch.setattr(torch.cuda, "stream", select_stream)
@@ -1892,12 +1916,26 @@ def test_capture_registers_pool_before_fallible_stream_cleanup(
     monkeypatch.setattr(torch.cuda, "CUDAGraph", CaptureGraph)
     monkeypatch.setattr(workspace, "_body", lambda: torch.zeros(1))
     monkeypatch.setattr(workspace, "_finite_body", lambda: None)
-    with pytest.raises(RuntimeError) as caught:
+    with pytest.raises(
+        BaseExceptionGroup if failure == "inner-and-outer" else RuntimeError
+    ) as caught:
         workspace._capture(validation=validation)
-    assert caught.value is primary and current is original_stream
+    assert tuple(_leaves(caught.value)) == (
+        (primary, outer_error) if failure == "inner-and-outer" else (primary,)
+    )
+    assert current is original_stream
     check_registration()
+    if failure in ("inner-restore", "inner-and-outer"):
+        with pytest.raises(BaseExceptionGroup) as cleanup:
+            scope.close()
+        assert tuple(_leaves(cleanup.value)) == (reset_error,)
+        check_registration()
+        assert not workspace.closed and scope in weights._scopes
+        assert all(a is b for a, b in zip(workspace.tensors(), buffers, strict=True))
     scope.close()
-    assert resets == [True]
+    assert resets == [True] * (
+        2 if failure in ("inner-restore", "inner-and-outer") else 1
+    )
     assert scope.ledger().live_graphs == 0
     assert workspace.pool is workspace.state_pool is None
     weights.close()
