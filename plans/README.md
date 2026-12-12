@@ -240,9 +240,14 @@ creates no fresh prerequisite evidence and changes no scientific gate.
 [Plan 017](017-preflight-payload-assembly.md) specifies one read-only ordinary
 preflight payload assembler over verified smoke, fixture and study bytes. It
 preserves statuses and historical pins, bounds canonical output and retains
-physical source receipts separately. Independent design review approved this
-two-file unit. Implementation acceptance remains pending. Full 18-role assembly,
-publication, resource derivation and scientific release remain separate.
+physical source receipts separately. Independent implementation review approved
+both final file hashes. Coordinator v18 checks passed 218 focused core tests,
+strict two-file typing, Ruff, formatting and complete patch whitespace checks.
+The unchanged assay reader accepts valid scalar legacy and encoded inputs and
+rejects preserved failures and altered bindings. The original worker typing
+failure remains recorded. This establishes representation and byte links only.
+Full 18-role assembly, publication, resource derivation and scientific release
+remain separate.
 
 [Plan 018](018-cpu-snapshot-recomputation.md) specifies independent synthetic CPU
 recomputation and continuation controls through the existing snapshot path.
