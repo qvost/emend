@@ -222,7 +222,7 @@ licenses, `short-preflight.json`, `continuation-calibration.json`,
 doubles establish allocation lifetime and failure behavior. The separate
 CUDA report establishes the bounded model and kernel results.
 
-The final completed heldout report `continuation-final.json` has SHA-256
+The earlier completed heldout report `continuation-final.json` has SHA-256
 `f4f49317d24d53b1ef893448c25db8c02f35aa7bd29ff8341be9b941c14fcb65`.
 All 14 length/fixture cases passed canonical exactness and the two branch
 storage checks. All 50 whole/segmented comparisons passed the frozen bounds
@@ -238,9 +238,55 @@ states and zero state/readout bytes. `weight-lifetime.json` separately checks
 real replay after a sibling scope closes, shared weight closure and the frozen
 closed allocator window.
 
-The final report's converter SHA-256 is
+That historical report's converter SHA-256 is
 `105ab5864ccd51dfd39bc6f94d92cd451cb848c34b159f811af9f385bfc81c3e`,
-which matches the integrated backend. The earlier reports remain retained.
+which identifies the backend before the interruption-output fix. The reports
+remain retained. The current source binding follows below.
+
+## Refreshed source-bound evidence
+
+The interruption-output fix changed the backend file hash without changing
+its numerical forward code. The execution worker reran the numerical preflight
+and replay smoke against backend SHA-256
+`c14f91e441245da4dcbeac68f5f010324d95f909eb312348d58ef5033e84701d`.
+The refreshed report is `continuation-refresh-d3cb1cc.json` in the worker's
+retained backend directory. Its SHA-256 is
+`6469d0f04e1fc13069fa15387dcfccbb921389c930feda313da524057137264b`.
+
+All 98 source probes, 14 continuation cases and 50 grouped comparisons passed.
+Canonical and restored continuation were exact, all 288 branch storages were
+disjoint, and both closed ledgers reported zero live storage. Maximum grouped
+field relative RMS error was `0.01251441768403878`. Maximum logit relative RMS
+error was `0.017154024962340916`. The original calibration and the frozen
+relative and absolute bounds stayed unchanged. Host lifetime high water mark
+was 1,846,976,512 bytes. CUDA allocated and reserved peaks were 1,085,623,808
+and 1,281,359,872 bytes.
+
+The refreshed replay retained
+`artifacts/replay-smoke-refresh-d3cb1cc/smoke.json`, with SHA-256
+`0590d7f12f9c803b269b51b1ba33d51504497ea3d0bc841fdfb746ac23603a18`.
+Both scopes answered all 16 questions. All five operational checks passed,
+including repeat output, no-op deletion and zero closed private storage.
+The token-reference score remained 0/16. This check does not establish decoded
+task ability.
+
+The assay prerequisite index is
+`assay-execution-evidence-refresh-d3cb1cc/index.json` in the worker's backend
+directory. Its SHA-256 is
+`4c81a115065f4563382da9299db917089953e51c2bfa402b4c81de730d50b958`.
+It binds 18 artifact roles and 7,303,134 artifact bytes. The committed assay
+reader verified every path, size and hash without importing Torch, FLA,
+Triton, tokenizers or the backend. Exact refresh commands, environments and
+exit codes remain under `evidence-refresh-d3cb1cc/` beside the index directory.
+Earlier reports remain unchanged.
+
+The actual frozen assay uses Plan 004, the real local tokenizer and one shared
+model lifetime. Its fixed ceilings are 2,723,803,136 host bytes,
+4,652,050,022 device bytes, 64 MiB of retained artifacts including prerequisites,
+1,024,000 consumed tokens and 1,800 seconds checked at operation boundaries.
+Admission requires current host and device reserves. Evaluation requires a
+persisted passed calibration decision. Neither the refreshed preflight nor
+the replay smoke satisfies that task gate.
 
 ## Real replay integration
 

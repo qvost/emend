@@ -47,6 +47,6 @@ All 64 source tests, 62 study tests and 57 assay tests pass on Python 3.11.18, w
 
 ## Next milestone
 
-Run the frozen assay on separate calibration and evaluation contexts after refreshing source-bound evidence. The real replay smoke completed 16 questions with correct ownership and no operational errors, but its token-reference score was 0/16. Timer, interruption and cleanup fault checks now pass. Correction capacity and learned repair depend on a usable decoded task result. The [execution record](docs/execution.md) gives the model environment, commands and bounded evidence.
+Run the frozen assay on separate calibration and evaluation contexts. The refreshed source-bound evidence passes numerical, ownership and replay checks. The real replay smoke completed 16 questions with no operational errors, but its token-reference score was 0/16. Timer, interruption and cleanup fault checks pass. Correction capacity and learned repair depend on a usable decoded task result. The [execution record](docs/execution.md) gives the model environment, commands and bounded evidence.
 
 The initial scope is deletion of records from a sealed source. Insertions, replacements, appending after repair, and serving APIs require later work. Approximate state repair does not establish privacy erasure or undo external actions.
