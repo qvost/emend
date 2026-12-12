@@ -14,7 +14,7 @@ The coordinator reviews evidence, integrates separate contributions and pushes v
 | Replay | One complete replay-only study | Answers, accepted revisions, failures, partial costs, skipped events and teardown evidence | Real CUDA smoke passed operational checks; timer and grouped-error cleanup checks pass |
 | Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Original attempt reached the resource deadline; partial evidence retained, task quality unresolved |
 | Execution recovery | Exact token execution under the unchanged assay limits | Eager/graph equality, private workspace ownership, complete costs and refreshed source evidence | [Long parity remains failed and the queue probe supplies no resource case](../docs/execution-recovery.md); complete CUDA gates and assay fit remain unresolved |
-| Exact snapshots | Reuse canonical revisions with independent scope storage | Causal demand, complete ownership and physical costs, independent recomputation and unchanged scientific gates | [Plan 006](006-exact-snapshot-reuse.md) scalar construction accepted; [Plan 008](008-cpu-snapshot-tensors.md) CPU copier passed review and 50 focused tests; [Plan 010](010-canonical-replay-origin.md) replay provenance passed review and focused checks; snapshot runtime integration and scientific gates remain pending |
+| Exact snapshots | Reuse canonical revisions with independent scope storage | Causal demand, complete ownership and physical costs, independent recomputation and unchanged scientific gates | [Plan 006](006-exact-snapshot-reuse.md) scalar construction accepted; [Plan 008](008-cpu-snapshot-tensors.md) CPU copier passed review and 50 focused tests; [Plan 010](010-canonical-replay-origin.md) replay provenance passed review and focused checks; [Plan 013](013-cpu-snapshot-runtime.md) CPU runtime design passed review; implementation and scientific gates remain pending |
 | Artifact encoding and storage | Preserve exact artifact bytes within explicit stored and decoded limits | Bounded decoding, integrity rejection, complete bounded inventory, no-overwrite publication and retained failure evidence | [Plan 007](007-bounded-artifact-codec.md) codec, [Plan 009](009-bounded-artifact-store.md) private store and [Plan 011](011-read-persisted-artifacts.md) persisted reader passed independent review and focused checks; [Plan 012](012-encoded-study-publication.md) caller migration design passed review; implementation remains pending |
 | Representation | Oracle correction capacity and usable gradients | Recurrent and convolution corrections, query fidelity and measured resource use | Pending usable task ability and a reviewed resource decision |
 | Learned comparison | Factual descriptors and joint, additive and pooled repairs | Matched observations and budgets, tuned replay comparison, complete workload costs | Pending representation and resource evidence |
@@ -175,6 +175,12 @@ rechecked plan has no remaining review blocker. Implementation must retain
 complete in-memory failures and physical file charges. A published index
 alone cannot certify final descriptor closure, and no universal failure-output
 bound or future assay fit is claimed.
+
+Plan 013 specifies explicit CPU snapshot save and materialize operations using
+the existing copier and canonical origins. Its reviewed design registers
+pending storage before copy, retains source leases, checks ownership transfer
+and preserves cumulative costs. Implementation, causal lookup orchestration,
+CUDA support and scientific gates remain pending.
 
 ## Findings considered and rejected
 
