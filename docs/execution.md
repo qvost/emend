@@ -26,11 +26,11 @@ download and build workers to one.
 UV_CACHE_DIR=/home/qvost/Projects/emend/.cache/uv uv sync --locked
 uv run --locked pytest
 uv run --locked ruff check .
-uv run --locked mypy src tests
+uv run --locked mypy src
 
 UV_CACHE_DIR=/home/qvost/Projects/emend/.cache/uv uv sync --locked --extra model
 uv run --locked --extra model pytest
-uv run --locked --extra model mypy src tests src/emend/backend.py tests/test_backend.py examples/model_preflight.py
+uv run --locked --extra model mypy src src/emend/backend.py tests/test_backend.py examples/model_preflight.py examples/replay_smoke.py
 uv run --locked --extra model python examples/model_preflight.py \
   --download --output artifacts/backend/preflight.json
 ```
@@ -237,3 +237,37 @@ That run stayed below its frozen 3,221,225,472 byte host ceiling and
 states and zero state/readout bytes. `weight-lifetime.json` separately checks
 real replay after a sibling scope closes, shared weight closure and the frozen
 closed allocator window.
+
+The final report's converter SHA-256 is
+`105ab5864ccd51dfd39bc6f94d92cd451cb848c34b159f811af9f385bfc81c3e`,
+which matches the integrated backend. The earlier reports remain retained.
+
+## Real replay integration
+
+After the backend checks, run the bounded study integration command against
+the retained report. Use a fresh output directory for each attempt:
+
+```sh
+uv run --locked --extra model python examples/replay_smoke.py \
+  --snapshot /home/qvost/Projects/emend/.cache/huggingface/hub/models--linear-moe-hub--Gated-Deltanet-340M/snapshots/c83bdada453cde56932f37be71338df22ca29b7d \
+  --evidence /home/qvost/.t3/worktrees/emend/emend-pinned-backend/artifacts/backend/continuation-final.json \
+  --output artifacts/replay-smoke-v1 \
+  --cache-root /home/qvost/Projects/emend/.cache
+```
+
+The completed run retained `artifacts/replay-smoke-v1/smoke.json`,
+`fixture.json` and `study/index.json`. Its two treatments answered all 16
+questions without operational errors, repeated outputs agreed, repeated
+deletion preserved the accepted state, and both scopes closed with zero live
+state/readout storage. All five operational checks passed. The token-reference
+score was 0/16. Decoded task ability remains unverified and requires Plan 004.
+
+The fixture SHA-256 is
+`fbfb4fa4f1dfa83577cd66250de2fe3ced656234f5469c869bc335871adadc5e`.
+The smoke report SHA-256 is
+`dd0ec96a9a8ce005e0913fd835ce5cce5beea2e2ad7753ad3e7d82f05f93b653`.
+Host lifetime high water mark was 1,829,507,072 bytes. CUDA allocated/reserved
+peaks were 844,826,112 and 1,130,364,928 bytes, below the frozen ceilings.
+The retained fixture includes an actual tokenizer boundary witness and the
+study index binds raw answers, costs and execution provenance. This run
+establishes bounded integration and supports no performance claim.

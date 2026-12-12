@@ -4,7 +4,7 @@ Editable LLM inference research by Shaligram Labs.
 
 Emend investigates whether a frozen recurrent LLM can revise its memory after interacting context deletions at lower total cost than replaying the retained context.
 
-The exact source module and deterministic replay runner are implemented. They preserve original token blocks, check cumulative deletions, isolate question storage and retain failure and cost evidence. The pinned CUDA backend is undergoing numerical and resource checks. Real study integration, frozen-model task ability, repair quality and performance remain unverified.
+The exact source module and deterministic replay runner are implemented. They preserve original token blocks, check cumulative deletions, isolate question storage and retain failure and cost evidence. The pinned CUDA backend passes bounded compatibility, continuation, storage ownership and real replay integration checks. Frozen-model task ability, repair quality and performance remain unverified.
 
 ## Research question
 
@@ -47,6 +47,6 @@ All 64 source tests and 49 study tests pass on Python 3.11.18, with Ruff and str
 
 ## Next milestone
 
-Complete the pinned Gated DeltaNet backend checks and run a bounded replay study with real weights. Then measure the frozen model's task ability on separate calibration and evaluation contexts. Correction capacity and learned repair depend on those gates.
+Close the remaining timer-failure cleanup gap and measure the frozen model's task ability on separate calibration and evaluation contexts. The real replay smoke completed 16 questions with correct ownership and no operational errors, but its token-reference score was 0/16. Correction capacity and learned repair depend on a usable task result. The [execution record](docs/execution.md) gives the model environment, commands and bounded evidence.
 
 The initial scope is deletion of records from a sealed source. Insertions, replacements, appending after repair, and serving APIs require later work. Approximate state repair does not establish privacy erasure or undo external actions.

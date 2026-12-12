@@ -10,9 +10,9 @@ The coordinator reviews evidence, integrates separate contributions and pushes v
 | --- | --- | --- | --- |
 | Research | Recheck pinned sources and specify the executable replay path | Primary source links, compatibility findings, failure policy and resource limits | Complete, see `research/README.md` |
 | Source | Minimal Python project and exact sealed-source revisions | Focused source tests, reproducible dependency commands | Complete, reviewed and checked in main |
-| Backend | Pinned model loading and complete state ownership | Real short forward pass, state inventory, independent cache copies and continuation checks | In progress in isolated worktree |
-| Replay | One complete replay-only study | Answers, accepted revisions, failures, partial costs, skipped events and teardown evidence | Deterministic implementation reviewed and checked in main; real execution requires backend |
-| Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Pending reliable replay |
+| Backend | Pinned model loading and complete state ownership | Real short forward pass, state inventory, independent cache copies and continuation checks | Reviewed, integrated and bounded CUDA checks passed |
+| Replay | One complete replay-only study | Answers, accepted revisions, failures, partial costs, skipped events and teardown evidence | Real CUDA smoke passed operational checks; timer-failure cleanup fix remains |
+| Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Pure preparation/scoring worker commit ready for review; real execution pending reliable replay |
 | Representation | Oracle correction capacity and usable gradients | Recurrent and convolution corrections, query fidelity and measured resource use | Pending usable task ability |
 | Learned comparison | Factual descriptors and joint, additive and pooled repairs | Matched observations and budgets, tuned replay comparison, complete workload costs | Pending representation and resource evidence |
 | Closeout | Reproducible commands and supported research conclusions | Improvement review, prose review, clean checks and remote milestone commits | Continuous |
@@ -31,6 +31,8 @@ The research gates can reject a mechanism. A failed task, compatibility or capac
 | Backend worker | Isolated branch `emend/pinned-backend`. `backend.py`, backend checks, preflight and execution documentation. Exclusive model environment and GPU ownership. Configuration transfers after source integration. |
 | Replay worker | Isolated branch `emend/replay-study`. `study.py`, `methods.py` and `tests/test_study.py` under plan 002. No model environment or GPU work. |
 | Improvement advisor | `plans/reviews/initial-improve.md` and `plans/002-replay-study.md`. Source remains read-only. |
+| Assay advisor | `plans/reviews/source-replay-v2.md` and `plans/004-frozen-assay.md`, integrated from `e181183`. Source remains read-only. |
+| Assay worker | Isolated branch `emend/frozen-assay`. `assay.py`, `examples/frozen_assay.py` and `tests/test_assay.py`. No model environment or GPU work. |
 
 Implementation workers receive isolated worktrees and explicit file ownership. Reviewers use the improve skill without modifying source. Documentation passes use unslop while preserving technical claims and evidence.
 
@@ -49,6 +51,12 @@ The coordinator reviewed source worker commit `72d9ea5c0fb4c8525cbe1190e5b71eeaf
 The coordinator reviewed replay worker commit `a1c110a719769600e4cc0a71ae7d9671917f8648` and integrated it as `7ec9ab2`. The runner retains complete or partial answers, accepted revisions, primary and ordered cleanup errors, skipped events and separate workload/teardown costs. It publishes immutable scalar evidence with artifact hashes. Coordinator checks also enforce both allocated and reserved device peaks and expose the public study API. All 113 focused source/study tests, Ruff lint/format and strict mypy pass in the core environment. The package still imports without Torch. Token-reference scoring is distinct from decoded task correctness. Real model integration, KL, state fidelity and performance remain unverified.
 
 Plan 004 specifies the frozen assay and its calibration decision. The private `_run_study_with_weights` operation reuses the existing transaction runner while leaving shared load and close to the parent assay. Child artifacts bind a compact reference to the parent's full execution attestation. Focused CPU checks verify separate scopes, continued use of the same weights and cleanup after child publication failure. The assay worker owns preparation, interpreter, scoring and orchestration. Real execution still requires the backend and replay gates.
+
+The coordinator reviewed backend worker commit `8936bb716dd42c44bf82419ec9b2ae39d2f72b0c` and integrated it as `63f9f5b`. Final CUDA evidence binds the integrated backend's SHA-256. It passes all 14 calibration/heldout cases, 96 packed MLP probes, two historical layer probes, exact canonical continuation and 288 distinct storages across each parent and two branches. Closed ledgers report zero live state/readout bytes. The coordinator checked the artifact and reran all 127 source/study/backend tests with the existing model environment. Core-only verification passes 113 tests and skips the optional backend module. Ruff and strict production typing pass. See `docs/execution.md` for hashes, limits and claim boundaries.
+
+The backend worker executed the integrated `examples/replay_smoke.py` on CUDA. Both treatments completed all 16 scheduled questions, repeated outputs agreed, the repeated deletion remained a no-op and closed state/readout storage was zero. The token-reference score was 0/16 with no operational failures. The coordinator checked the retained artifact hashes. This establishes the bounded replay path, while decoded task ability remains unresolved.
+
+The assay worker identified a remaining study cleanup gap after the private extraction. `_safe_begin` calls `_begin` outside its guard before treatment close, and `_safe_finish` retries `_finish` without protecting that fallback. A timer-helper failure can therefore bypass normal treatment cleanup. This requires a scoped fix and one-shot/persistent timer-fault checks before assay acceptance. The existing phase-boundary tests cover ledger failures. They do not establish timer-failure safety.
 
 ## Findings considered and rejected
 
