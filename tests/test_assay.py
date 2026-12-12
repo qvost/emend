@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import replace
+import json
+import re
+import runpy
+import subprocess
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -15,6 +21,8 @@ from emend.context import Ask, Delete, Digest, RecordId, TokenizationPin
 
 class ToyTokenizer:
     def encode(self, text: str) -> tuple[int, ...]:
+        if text == "ac":
+            return (400,)
         return tuple(ord(char) + 3 for char in text)
 
     def decode(self, tokens: tuple[int, ...]) -> str:
@@ -80,6 +88,901 @@ def perfect_rows(
                         )
                     )
     return tuple(rows)
+
+
+def prerequisite_values(pin: s.ExecutionPin) -> dict[str, object]:
+    """Small receipts exercise admission structure, without model evidence."""
+    source = [{"source": "test.weight", "bytes": 4, "sha256": "d" * 64}]
+    destination = [{"name": "test.weight", "sha256": "d" * 64}]
+    inventory_digest = hashlib.sha256(
+        json.dumps(destination, sort_keys=True).encode()
+    ).hexdigest()
+    code = {"test_only": "scalar converter"}
+    conversion = {
+        "checkpoint_sha256": "e" * 64,
+        "destination_inventory_sha256": inventory_digest,
+        "embedding_head_equal_and_tied": True,
+        "conversion_policy": "scalar-test-only",
+        "reference_files": {"test.py": "f" * 64},
+    }
+    provenance = {
+        "model_id": pin.model_id,
+        "model_revision": pin.weight_revision,
+        "fla_revision": pin.source_revision,
+        "config_sha256": pin.configuration,
+        "tokenizer_sha256": pin.tokenization.artifact,
+        "checkpoint_sha256": "e" * 64,
+        "source_inventory": source,
+        "destination_inventory": destination,
+        "destination_inventory_sha256": inventory_digest,
+        "conversion_policy": "scalar-test-only",
+        "converter_sha256": s._digest(code),
+        "embedding_head_equal_and_tied": True,
+        "all_parameters_frozen": True,
+        "eval": True,
+        "unexplained_missing_keys": [],
+        "unexplained_unexpected_keys": [],
+        "vocabulary_size": pin.vocabulary_size,
+        "numerical_policy": "scalar-test-only",
+    }
+    field = {"max_abs": 0, "relative_rms": 0, "reference_max_abs": 1, "finite": True}
+    persistent = [
+        {**field, "layer": layer, "field": name}
+        for layer in range(24)
+        for name in (
+            "recurrent_state",
+            "conv_state[0]",
+            "conv_state[1]",
+            "conv_state[2]",
+        )
+    ]
+    comparison = {"bounded_error_gate": "passed", "fields": persistent, "logits": field}
+    ledger = {
+        "live_states": 0,
+        "live_state_bytes": 0,
+        "live_readout_bytes": 0,
+        "token_counts_exact": True,
+        "attempted_input_tokens": 1,
+        "input_tokens": 1,
+    }
+    lengths = (1, 3, 4, 5, 63, 64, 65)
+    cases = [
+        {
+            "length": length,
+            "token_ids": [10] * length,
+            "restored_continuation_exact": True,
+            "fixed_step_repeat_exact": True,
+            "independent_mutated_fields": 96,
+            "whole_vs_token_step": comparison,
+        }
+        for length in lengths
+    ]
+    calibration = {
+        "status": "passed",
+        "errors": 0,
+        "provenance": provenance,
+        "fixed_reference_thresholds": {"test_only": "exact"},
+        "reference_files": conversion["reference_files"],
+        "mlp_reference": [
+            {**field, "layer": layer, "length": length, "dtype": dtype}
+            for layer in range(24)
+            for length in (1, 65)
+            for dtype in ("torch.float32", "torch.bfloat16")
+        ],
+        "layer_reference": [
+            {**field, "layer": 0, "length": length, "D_perturbation_exact": True}
+            for length in (1, 65)
+        ],
+        "teardown_scope_ledger": ledger,
+        "continuation": cases,
+    }
+    frozen = {
+        "canonical": "fixed-token-step-v1",
+        "calibration_sha256": s._digest(calibration),
+    }
+    holdout = {
+        **calibration,
+        "continuation_policy": frozen,
+        "continuation": [
+            {
+                **case,
+                "split": split,
+                "canonical_policy": "fixed-token-step-v1",
+                "token_ids": [10 if split == "calibration-recheck" else 11]
+                * case["length"],
+                "canonical_vs_explicit_token_step_exact": True,
+                "parent_and_other_branch_unchanged": True,
+                "two_branch_storage_proof": {
+                    "pairwise_disjoint": True,
+                    "fresh_cache_layer_and_state_dicts": True,
+                    "unique_storage_count": 288,
+                    "persistent_fields_per_state": 96,
+                },
+                "whole_vs_token_step": comparison,
+                "segmented": []
+                if case["length"] == 1
+                else [{"canonical_exact": True, "vs_token_step": comparison}],
+            }
+            for split in ("calibration-recheck", "heldout")
+            for case in cases
+        ],
+    }
+    attestation = {
+        "backend_provenance": provenance,
+        "environment_digest": pin.resolved_environment,
+        "numerical_policy_digest": pin.numerical_policy,
+    }
+    manifest = {"execution_evidence_digest": s._digest(attestation)}
+    treatment = {
+        "status": "complete",
+        "teardown_complete": True,
+        "primary_error": None,
+        "cleanup_errors": [],
+        "teardown_cost": {"memory": ledger},
+    }
+    report = {
+        "status": "complete",
+        "primary_error": None,
+        "cleanup_errors": [],
+        "manifest": s._digest(manifest),
+        "treatments": [treatment, treatment],
+        "questions": {"scheduled": 16, "answered": 16},
+    }
+    reports = {
+        "execution.json": attestation,
+        "manifest.json": manifest,
+        "report.json": report,
+    }
+    fixture = {"backend_evidence": {"sha256": s._digest(holdout)}}
+    return {
+        "checkpoint-inventory": {
+            "model_id": pin.model_id,
+            "model_revision": pin.weight_revision,
+            "checkpoint_sha256": "e" * 64,
+            "source_inventory": source,
+            "source_tensor_count": 1,
+            "source_payload_bytes": 4,
+        },
+        "tensor-inventory": {
+            "destination_inventory": destination,
+            "destination_inventory_sha256": inventory_digest,
+        },
+        "conversion-policy": conversion,
+        "conversion-code": code,
+        "numeric-tolerances": {
+            "source_reference_bounds": {"test_only": "exact"},
+            "continuation": frozen,
+        },
+        "backend-calibration": calibration,
+        "backend-holdout": holdout,
+        "study-preflight": {
+            "status": "passed",
+            "fixture": fixture,
+            "study_reports": reports,
+            "study_index": {
+                "files": [
+                    {
+                        "path": name,
+                        "bytes": len(s._encode(value)),
+                        "sha256": s._digest(value),
+                    }
+                    for name, value in reports.items()
+                ]
+            },
+            "smoke": {
+                "status": "passed",
+                "fixture_sha256": s._digest(fixture),
+                "checks": dict.fromkeys(
+                    (
+                        "closed_storage",
+                        "complete",
+                        "no_op",
+                        "questions",
+                        "repeat_outputs",
+                    ),
+                    True,
+                ),
+            },
+        },
+    }
+
+
+def write_evidence(tmp_path: Path) -> tuple[Path, Path]:
+    root = tmp_path / "evidence"
+    root.mkdir()
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    values: dict[str, object] = {
+        role: {"test_only": True} for role in a.REQUIRED_EVIDENCE_ROLES
+    }
+    values.update(
+        {
+            "configuration": {"model_type": "test-only"},
+            "tokenizer": {"test_only": True},
+            "tokenizer-options": a.TOKENIZER_OPTIONS,
+            "environment": s._environment(),
+            "numerical-policy": "scalar-test-only",
+            "numeric-tolerances": {"test_only": "exact integers"},
+            "backend-calibration": {"status": "passed"},
+            "backend-holdout": {"status": "passed"},
+            "study-preflight": {"status": "passed"},
+            "resource-observations": {
+                "host_peak_bytes": 1000,
+                "device_peak_bytes": 2000,
+            },
+        }
+    )
+    pin = replace(
+        execution_pin(),
+        configuration=s._digest(values["configuration"]),
+        tokenization=replace(
+            execution_pin().tokenization, artifact=s._digest(values["tokenizer"])
+        ),
+    )
+    values.update(prerequisite_values(pin))
+    tok = ToyTokenizer()
+    values["tokenizer-witness"] = {
+        "tokenizer_sha256": pin.tokenization.artifact,
+        "options_sha256": pin.tokenization.options,
+        "blocks": ["a", "b", "c"],
+        "block_ids": [tok.encode("a"), tok.encode("b"), tok.encode("c")],
+        "deleted_indices": [1],
+        "retained_ids": tok.encode("a") + tok.encode("c"),
+        "flattened_ids": [400],
+    }
+    entries = []
+    for role, value in values.items():
+        data = s._encode(value)
+        path = root / f"{role}.json"
+        path.write_bytes(data)
+        entries.append(
+            a.Artifact(
+                path.name, len(data), Digest(hashlib.sha256(data).hexdigest()), role
+            )
+        )
+    (snapshot / "config.json").write_bytes(s._encode(values["configuration"]))
+    (snapshot / "tokenizer.json").write_bytes(s._encode(values["tokenizer"]))
+    (root / "index.json").write_bytes(
+        s._encode(
+            {
+                "schema_version": a.EVIDENCE_SCHEMA,
+                "execution": pin,
+                "artifacts": entries,
+                "resources": s.ResourceLimits(
+                    1 << 40, 2 << 30, a.ARTIFACT_CAP, 1_024_000
+                ),
+                "admission": a.AdmissionObservations(4 << 30, 7 << 30, 8 << 30),
+            }
+        )
+    )
+    return root / "index.json", snapshot
+
+
+@dataclass
+class ScalarState:
+    scope: ScalarScope
+    tokens: tuple[int, ...]
+    cursor: int
+    mutable: list[int]
+    released: bool = False
+
+
+class ScalarFault(Exception):
+    def __init__(self, kind: str = "backend") -> None:
+        self.kind = kind
+        super().__init__("SECRET must not be serialized")
+
+
+class ScalarScope:
+    def __init__(self, weights: ScalarWeights) -> None:
+        self.weights = weights
+        self.states: list[ScalarState] = []
+        self.closed = False
+        self.inputs = self.attempted = self.emitted = self.peak = 0
+        self.answer_returned = False
+
+    def allocate(self, tokens: tuple[int, ...]) -> ScalarState:
+        state = ScalarState(self, tokens, len(tokens), [0])
+        self.states.append(state)
+        self.peak = max(self.peak, sum(not s.released for s in self.states) * 10)
+        return state
+
+    def replay(self, tokens: Sequence[int]) -> ScalarState:
+        self.attempted += len(tokens)
+        self.inputs += len(tokens)
+        return self.allocate(tuple(tokens))
+
+    def validate(self, state: ScalarState, *, retained_tokens: int) -> None:
+        assert (
+            state.scope is self
+            and not state.released
+            and state.cursor == retained_tokens
+        )
+
+    def fork(self, state: ScalarState) -> ScalarState:
+        assert state.mutable == [0]
+        return self.allocate(state.tokens)
+
+    def answer(self, state: ScalarState, query: s.Query) -> tuple[int, ...]:
+        assert state.scope is self and not state.released
+        state.mutable[0] += 1
+        self.inputs += len(query.tokens)
+        self.attempted += len(query.tokens)
+        if self.weights.answer_fault is not None:
+            raise self.weights.answer_fault
+        tok = ToyTokenizer()
+        fields = dict(
+            re.findall(
+                r"(?:^|\n)(?:[0-9a-f]{24}: )?([a-z]+) = ([a-z]+)",
+                tok.decode(state.tokens[1:]),
+            )
+        )
+        text = tok.decode(query.tokens)
+        match = re.search(r"(?:value of |Latest )([a-z]+)", text)
+        assert match is not None
+        value = "wrong" if self.weights.wrong else fields[match[1]]
+        output = tok.encode(value) + (2,)
+        self.inputs += len(output) - 1
+        self.attempted += len(output) - 1
+        self.emitted += len(output)
+        self.answer_returned = True
+        return output
+
+    def release(self, state: ScalarState) -> None:
+        assert state.scope is self
+        state.released = True
+
+    def close(self) -> None:
+        for state in self.states:
+            self.release(state)
+        self.closed = True
+
+    def ledger(self) -> s._Memory:
+        live = sum(not state.released for state in self.states)
+        if self.weights.ledger_fault and self.answer_returned:
+            raise ScalarFault("device")
+        return s._Memory(
+            live,
+            live * 10,
+            0,
+            self.peak,
+            1000,
+            1000 + live * 10,
+            2000,
+            9999999999
+            if self.weights.resource_fault and self.answer_returned
+            else 2000,
+            2000,
+            self.inputs,
+            self.emitted,
+            self.attempted,
+            True,
+            None,
+        )
+
+
+class ScalarWeights:
+    def __init__(self, execution: s.ExecutionPin) -> None:
+        self.execution = execution
+        self.frozen_eval = True
+        self.eos_id = 2
+        self.scopes: list[ScalarScope] = []
+        self.closes = 0
+        self.wrong = False
+        self.answer_fault: BaseException | None = None
+        self.close_fault: BaseException | None = None
+        self.resource_fault = False
+        self.ledger_fault = False
+        self.provenance: dict[str, object] = {
+            "model_id": s._MODEL,
+            "model_revision": s._WEIGHTS,
+            "fla_revision": s._SOURCE,
+            "config_sha256": execution.configuration,
+            "tokenizer_sha256": execution.tokenization.artifact,
+            "vocabulary_size": execution.vocabulary_size,
+            "numerical_policy": "scalar-test-only",
+        }
+
+    def scope(self) -> ScalarScope:
+        assert self.closes == 0
+        assert all(
+            scope.closed and scope.ledger().live_states == 0 for scope in self.scopes
+        )
+        scope = ScalarScope(self)
+        self.scopes.append(scope)
+        return scope
+
+    def synchronize(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closes += 1
+        assert all(scope.closed for scope in self.scopes)
+        if self.close_fault is not None:
+            raise self.close_fault
+
+
+def prepared_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, ScalarWeights, list[Path]]:
+    index, snapshot = write_evidence(tmp_path)
+    monkeypatch.setattr(a, "_load_tokenizer", lambda evidence: ToyTokenizer())
+    manifest = a.prepare_assay(
+        snapshot=snapshot, evidence=index, output=tmp_path / "prepared", seed=17
+    )
+    weights = ScalarWeights(a.read_execution_evidence(index).execution)
+    weights.provenance.update(
+        json.loads((index.parent / "backend-holdout.json").read_bytes())["provenance"]
+    )
+    loads: list[Path] = []
+
+    def load(path: Path) -> ScalarWeights:
+        loads.append(path)
+        return weights
+
+    monkeypatch.setattr(a, "_load_weights", load)
+    monkeypatch.setattr(
+        a, "_observe_admission", lambda: a.read_execution_evidence(index).admission
+    )
+    monkeypatch.setattr(a, "_start_device_window", lambda: None)
+    monkeypatch.setattr(
+        a,
+        "_observe_device",
+        lambda window: a._DeviceObservation(window, 1000, 2000, 2000, 2000),
+    )
+    return manifest, weights, loads
+
+
+def test_lifetime_all_224_scopes_and_persisted_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, weights, loads = prepared_run(tmp_path, monkeypatch)
+    real_scope = weights.scope
+
+    def scope() -> ScalarScope:
+        if len(weights.scopes) >= 56:
+            decision = json.loads(
+                (tmp_path / "run" / "calibration-decision.json").read_bytes()
+            )
+            assert decision["decision"]["decision"] == "continue"
+        return real_scope()
+
+    monkeypatch.setattr(weights, "scope", scope)
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert report.status == "passed"
+    assert len(loads) == weights.closes == 1
+    assert len(weights.scopes) == 224
+    assert all(
+        scope.closed and scope.ledger().live_states == 0 for scope in weights.scopes
+    )
+    assert len(report.schedules) == 224 and len(report.questions) == 640
+    assert sum(len(row.treatment.events) for row in report.schedules) == 928
+    assert report.calibration is not None and report.calibration.canonical.correct == 64
+    assert report.evaluation is not None and report.evaluation.canonical.correct == 192
+    assert a.inspect_report(report.artifacts)["status"] == "passed"
+
+
+def test_calibration_negative_keeps_evaluation_unopened_and_simplification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    weights.wrong = True
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert report.status == "negative" and weights.closes == 1
+    assert len(weights.scopes) == 56
+    assert report.counts.skipped == 480
+    assert report.evaluation is None
+    assert a.inspect_report(report.artifacts)["status"] == "negative"
+    prepared, _ = a.read_prepared_assay(manifest)
+    simplified = a.prepare_assay(
+        snapshot=prepared.snapshot,
+        evidence=prepared.evidence_index,
+        output=tmp_path / "simplified",
+        seed=17,
+        task_version=2,
+        prior_report=report.artifacts,
+    )
+    assert a.read_prepared_assay(simplified)[0].task_version == 2
+
+
+@pytest.mark.parametrize(
+    "fault", ["attestation", "answer", "oom", "ledger", "resource", "close"]
+)
+def test_failure_closes_once_and_keeps_all_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    if fault == "attestation":
+        weights.frozen_eval = False
+    elif fault in ("answer", "oom"):
+        weights.answer_fault = ScalarFault("oom" if fault == "oom" else "backend")
+    elif fault == "ledger":
+        weights.ledger_fault = True
+    elif fault == "resource":
+        weights.resource_fault = True
+    else:
+        weights.close_fault = ScalarFault("device")
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert report.status == "failed" and weights.closes == 1
+    assert len(report.questions) == 640 and len(report.schedules) == 224
+    assert all(scope.closed for scope in weights.scopes)
+    assert "SECRET" not in (tmp_path / "run" / "report.json").read_text()
+    if fault == "resource":
+        answer = report.schedules[0].treatment.events[0].answer
+        assert (
+            answer is not None
+            and answer.tokens is not None
+            and answer.output_status == "complete"
+        )
+        assert (
+            report.questions[0].score is not None
+            and report.questions[0].score.raw_ids == answer.tokens
+        )
+    if fault == "oom":
+        assert len(weights.scopes) == 1
+
+
+def test_failure_publication_preserves_primary_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    weights.answer_fault = ScalarFault("oom")
+    weights.close_fault = ScalarFault("ownership")
+
+    def fail(*args: object) -> a.AssayReport:
+        raise OSError("SECRET")
+
+    monkeypatch.setattr(a, "_publish_assay", fail)
+    with pytest.raises(a.AssayArtifactError) as caught:
+        a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert weights.closes == 1
+    assert (
+        caught.value.report.primary_error is not None
+        and caught.value.report.primary_error.kind == "oom"
+    )
+    assert [error.stage for error in caught.value.report.cleanup_errors][-2:] == [
+        "shared-teardown",
+        "assay.publication",
+    ]
+
+
+@pytest.mark.parametrize("timer", ["_begin", "_finish"])
+def test_lifetime_outer_timer_failure_cannot_skip_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timer: str
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    original = getattr(a, timer)
+
+    def fail_after_load(*args: object, **kwargs: object) -> object:
+        if weights.closes == 1 or weights.scopes:
+            raise RuntimeError("SECRET")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(a, timer, fail_after_load)
+    with pytest.raises(a.AssayArtifactError) as caught:
+        a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert weights.closes == 1
+    assert len(caught.value.report.questions) == 640
+
+
+def test_cli_help_and_inspect_import_no_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, _, _ = prepared_run(tmp_path, monkeypatch)
+    guard = """
+import importlib.abc
+import runpy
+import sys
+class NoModel(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname.split('.')[0] in {'torch', 'tokenizers', 'fla', 'triton'} or fullname == 'emend.backend':
+            raise AssertionError('model import during help or inspection')
+sys.meta_path.insert(0, NoModel())
+sys.argv = ['examples/frozen_assay.py'] + sys.argv[1:]
+runpy.run_path('examples/frozen_assay.py', run_name='__main__')
+"""
+    for args in (("--help",), ("inspect", "--manifest", str(manifest))):
+        result = subprocess.run(
+            [sys.executable, "-c", guard, *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["contexts"] == 32
+
+
+@pytest.mark.parametrize("status,code", [("passed", 0), ("negative", 2), ("failed", 3)])
+def test_cli_result_exit_codes(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: str,
+    code: int,
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        a,
+        "run_assay",
+        lambda **kwargs: SimpleNamespace(
+            status=status, artifacts=Path("unused"), counts=None
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["frozen_assay.py", "run", "--manifest", "unused", "--output", "unused"],
+    )
+    namespace = runpy.run_path("examples/frozen_assay.py")
+    assert namespace["main"]() == code
+    assert json.loads(capsys.readouterr().out)["status"] == status
+
+
+@pytest.mark.parametrize("damage", ["reference", "query", "revision", "schedule"])
+def test_manifest_rejects_missing_reference_duplicate_query_and_forgery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    manifest, _, _ = prepared_run(tmp_path, monkeypatch)
+    envelope = json.loads(manifest.read_bytes())
+    context = envelope["contents"]["contexts"][0]
+    if damage == "reference":
+        context["references"].pop()
+    elif damage == "query":
+        context["queries"][1]["id"] = context["queries"][0]["id"]
+    elif damage == "revision":
+        context["source"]["_base"]["retained_tokens"] += 1
+    else:
+        envelope["contents"]["schedules"][0][1][0]["workload"]["events"][0]["revision"][
+            "retained_tokens"
+        ] -= 1
+    envelope["manifest_sha256"] = s._digest(envelope["contents"])
+    manifest.write_bytes(s._encode(envelope))
+    with pytest.raises(a.AssayAdmissionError):
+        a.read_prepared_assay(manifest)
+
+
+def test_artifact_caps_and_outputs_cannot_be_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, _, _ = prepared_run(tmp_path, monkeypatch)
+    prepared, _ = a.read_prepared_assay(manifest)
+    with pytest.raises(a.AssayAdmissionError, match="already exists"):
+        a.prepare_assay(
+            snapshot=prepared.snapshot,
+            evidence=prepared.evidence_index,
+            output=manifest.parent,
+            seed=17,
+        )
+    index = json.loads(prepared.evidence_index.read_bytes())
+    index["resources"]["max_total_consumed_tokens"] = 100
+    prepared.evidence_index.write_bytes(s._encode(index))
+    with pytest.raises(a.AssayAdmissionError, match="aggregate token budget"):
+        a.prepare_assay(
+            snapshot=prepared.snapshot,
+            evidence=prepared.evidence_index,
+            output=tmp_path / "too-small",
+            seed=17,
+        )
+    index["resources"]["retained_artifact_bytes"] = a.ARTIFACT_CAP + 1
+    prepared.evidence_index.write_bytes(s._encode(index))
+    with pytest.raises(a.AssayAdmissionError, match="hard artifact"):
+        a.read_execution_evidence(prepared.evidence_index)
+    index["resources"]["retained_artifact_bytes"] = 1024
+    prepared.evidence_index.write_bytes(s._encode(index))
+    with pytest.raises(a.AssayAdmissionError, match="prerequisite artifacts"):
+        a.read_execution_evidence(prepared.evidence_index)
+
+
+def test_failure_load_and_live_admission_use_no_scopes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+
+    def load(path: Path) -> ScalarWeights:
+        raise ScalarFault("incompatible")
+
+    monkeypatch.setattr(a, "_load_weights", load)
+    report = a.run_assay(manifest=manifest, output=tmp_path / "load-failed")
+    assert report.status == "failed" and not weights.scopes and weights.closes == 0
+    assert report.counts.skipped == 640
+    monkeypatch.setattr(
+        a, "_observe_admission", lambda: a.AdmissionObservations(1, 1, 8 << 30)
+    )
+    report = a.run_assay(manifest=manifest, output=tmp_path / "admission-failed")
+    assert report.status == "failed" and weights.closes == 0
+    assert report.primary_error is not None and report.primary_error.kind == "budget"
+
+
+def test_deadline_after_complete_answer_retains_output_and_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    now = [0.0]
+    monkeypatch.setattr(a.time, "monotonic", lambda: now[0])
+    original = ScalarScope.answer
+
+    def expire(
+        scope: ScalarScope, state: ScalarState, query: s.Query
+    ) -> tuple[int, ...]:
+        output = original(scope, state, query)
+        now[0] = a.DEADLINE_SECONDS + 1
+        return output
+
+    monkeypatch.setattr(ScalarScope, "answer", expire)
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert report.status == "failed" and weights.closes == 1
+    assert len(weights.scopes) == 1 and weights.scopes[0].closed
+    first, second = report.schedules[0].treatment.events
+    assert first.answer is not None and first.answer.output_status == "complete"
+    assert first.answer.tokens and second.outcome == "skipped"
+    assert report.questions[0].score is not None
+    assert report.questions[0].score.raw_ids == first.answer.tokens
+    assert report.primary_error is not None and report.primary_error.kind == "budget"
+    assert len(report.questions) == 640 and report.emitted_tokens > 0
+    assert a.inspect_report(report.artifacts)["status"] == "failed"
+
+
+@pytest.mark.parametrize("timer", ["_begin", "_finish"])
+def test_publication_timer_errors_keep_primary_and_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timer: str
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    weights.answer_fault = ScalarFault("oom")
+    original = getattr(a, timer)
+
+    def fail_after_close(*args: object, **kwargs: object) -> object:
+        if weights.closes:
+            raise ScalarFault("ownership")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(a, timer, fail_after_close)
+    with pytest.raises(a.AssayArtifactError) as caught:
+        a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert caught.value.report.primary_error is not None
+    assert caught.value.report.primary_error.kind == "oom"
+    stage = "publication.before" if timer == "_begin" else "publication.accounting"
+    assert caught.value.report.cleanup_errors[-1].stage == stage
+    assert caught.value.report.cleanup_errors[-1].kind == "ownership"
+    assert weights.closes == 1
+    assert len(caught.value.report.questions) == 640
+
+
+def rehash_index(path: Path) -> None:
+    index = json.loads(path.read_bytes())
+    for entry in index["files"]:
+        payload = (path.parent / entry["path"]).read_bytes()
+        entry["bytes"] = len(payload)
+        entry["sha256"] = hashlib.sha256(payload).hexdigest()
+    path.write_bytes(s._encode(index))
+
+
+@pytest.mark.parametrize("damage", ["noop", "scope-status", "ledger", "union"])
+def test_inspection_recomputes_integrity_after_hash_valid_rewrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    manifest, _, _ = prepared_run(tmp_path, monkeypatch)
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    payload = json.loads((report.artifacts.parent / "report.json").read_bytes())
+    result = next(
+        row
+        for row in payload["schedules"]
+        if row["schedule"] == ("repeat-a" if damage == "noop" else "union")
+    )
+    treatment = result["treatment"]
+    if damage == "noop":
+        next(event for event in treatment["events"] if event["outcome"] == "unchanged")[
+            "adopted"
+        ] = True
+    elif damage == "scope-status":
+        treatment["status"] = "failed"
+    elif damage == "ledger":
+        treatment["teardown_cost"]["memory"]["token_counts_exact"] = False
+    else:
+        treatment["final_revision"] = "f" * 64
+    child_index = Path(result["child_index"])
+    child_path = child_index.parent / "report.json"
+    child = json.loads(child_path.read_bytes())
+    child["treatments"][0] = treatment
+    child_path.write_bytes(s._encode(child))
+    rehash_index(child_index)
+    (report.artifacts.parent / "report.json").write_bytes(s._encode(payload))
+    rehash_index(report.artifacts)
+    with pytest.raises(a.AssayAdmissionError):
+        a.inspect_report(report.artifacts)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "status-only",
+        "fp32",
+        "mlp-coverage",
+        "layer-coverage",
+        "field-coverage",
+        "storage",
+        "converter",
+        "preflight",
+    ],
+)
+def test_prerequisite_semantics_reject_hash_valid_incomplete_evidence(
+    tmp_path: Path, damage: str
+) -> None:
+    index, _ = write_evidence(tmp_path)
+    role = "study-preflight" if damage == "preflight" else "backend-holdout"
+    path = index.parent / f"{role}.json"
+    report = json.loads(path.read_bytes())
+    if damage == "status-only":
+        report = {"status": "passed"}
+    elif damage == "fp32":
+        next(
+            probe
+            for probe in report["mlp_reference"]
+            if probe["dtype"] == "torch.float32"
+        )["relative_rms"] = 1e-4
+    elif damage == "mlp-coverage":
+        report["mlp_reference"].pop()
+    elif damage == "layer-coverage":
+        report["layer_reference"].pop()
+    elif damage == "field-coverage":
+        report["continuation"][0]["whole_vs_token_step"]["fields"].pop()
+    elif damage == "storage":
+        report["continuation"][0]["two_branch_storage_proof"][
+            "unique_storage_count"
+        ] = 1
+    elif damage == "converter":
+        report["provenance"]["converter_sha256"] = "f" * 64
+    else:
+        report["study_reports"]["report.json"]["status"] = "failed"
+    data = s._encode(report)
+    path.write_bytes(data)
+    envelope = json.loads(index.read_bytes())
+    entry = next(entry for entry in envelope["artifacts"] if entry["role"] == role)
+    entry.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+    index.write_bytes(s._encode(envelope))
+    with pytest.raises(a.AssayAdmissionError):
+        a.read_execution_evidence(index)
+
+
+def test_live_converter_binding_closes_before_opening_scopes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    weights.provenance["converter_sha256"] = "f" * 64
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert report.status == "failed" and weights.closes == 1 and not weights.scopes
+    assert (
+        report.primary_error is not None and report.primary_error.kind == "incompatible"
+    )
+
+
+@pytest.mark.parametrize("window", ["shared-startup.load", "shared-startup.attest"])
+def test_shared_startup_transient_cuda_peak_stops_before_scope_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, window: str
+) -> None:
+    manifest, weights, loads = prepared_run(tmp_path, monkeypatch)
+    peak = [0]
+    scopes = weights.scope
+
+    def reset_scope() -> ScalarScope:
+        peak[0] = 0
+        return scopes()
+
+    def sample(stage: str) -> a._DeviceObservation:
+        if stage == window:
+            peak[0] = (2 << 30) + 1
+        return a._DeviceObservation(stage, 1000, 2000, peak[0], peak[0])
+
+    monkeypatch.setattr(weights, "scope", reset_scope)
+    monkeypatch.setattr(a, "_observe_device", sample)
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert report.status == "failed" and len(loads) == weights.closes == 1
+    assert not weights.scopes and report.counts.skipped == 640
+    observed = next(
+        item for item in report.shared_device_observations if item.window == window
+    )
+    assert observed.peak_reserved_bytes == (2 << 30) + 1
+    assert observed.allocated_bytes == 1000 and observed.reserved_bytes == 2000
+    assert report.primary_error is not None and report.primary_error.kind == "budget"
 
 
 def test_interpreter_literal_example_and_restatement() -> None:
