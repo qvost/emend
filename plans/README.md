@@ -9,9 +9,9 @@ The coordinator reviews evidence, integrates separate contributions and pushes v
 | Milestone | Deliverable | Required evidence | Status |
 | --- | --- | --- | --- |
 | Research | Recheck pinned sources and specify the executable replay path | Primary source links, compatibility findings, failure policy and resource limits | Complete, see `research/README.md` |
-| Source | Minimal Python project and exact sealed-source revisions | Focused source tests, reproducible dependency commands | Implemented in worker branch, pending integration review |
+| Source | Minimal Python project and exact sealed-source revisions | Focused source tests, reproducible dependency commands | Complete, reviewed and checked in main |
 | Backend | Pinned model loading and complete state ownership | Real short forward pass, state inventory, independent cache copies and continuation checks | In progress in isolated worktree |
-| Replay | One complete replay-only study | Answers, accepted revisions, failures, partial costs, skipped events and teardown evidence | Deterministic work follows source; real execution requires backend |
+| Replay | One complete replay-only study | Answers, accepted revisions, failures, partial costs, skipped events and teardown evidence | Deterministic implementation in progress; real execution requires backend |
 | Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Pending reliable replay |
 | Representation | Oracle correction capacity and usable gradients | Recurrent and convolution corrections, query fidelity and measured resource use | Pending usable task ability |
 | Learned comparison | Factual descriptors and joint, additive and pooled repairs | Matched observations and budgets, tuned replay comparison, complete workload costs | Pending representation and resource evidence |
@@ -29,6 +29,7 @@ The research gates can reject a mechanism. A failed task, compatibility or capac
 | Repair researcher | `plans/research/repair-baselines.md` |
 | Source worker | Isolated branch `emend/exact-source`. Core package, source tests and initial project configuration. |
 | Backend worker | Isolated branch `emend/pinned-backend`. `backend.py`, backend checks, preflight and execution documentation. Exclusive model environment and GPU ownership. Configuration transfers after source integration. |
+| Replay worker | Isolated branch `emend/replay-study`. `study.py`, `methods.py` and `tests/test_study.py` under plan 002. No model environment or GPU work. |
 | Improvement advisor | `plans/reviews/initial-improve.md` and `plans/002-replay-study.md`. Source remains read-only. |
 
 Implementation workers receive isolated worktrees and explicit file ownership. Reviewers use the improve skill without modifying source. Documentation passes use unslop while preserving technical claims and evidence.
@@ -37,11 +38,13 @@ Before context exhaustion, the coordinator transfers reviewed state and worker l
 
 ## Current verification baseline
 
-The initial checkout is commit `dd6482595559b579de71734bed03b79a6a110476`. It contains documents and Python declarations. No importable implementation, dependency lock or runnable verification command exists yet. The first implementation milestone must establish those commands.
+The initial checkout at `dd6482595559b579de71734bed03b79a6a110476` contained documents and Python declarations. The source milestone adds an importable package, lockfile and focused verification commands.
 
 The remote is `https://github.com/qvost/emend.git`, with `main` as its default branch. The repository is public. Generated weights, environments, caches and experiment artifacts remain outside source commits under the existing ignore rules.
 
-The research milestone contains inspected primary sources, compatibility findings and implementation plans. It establishes no CUDA, model quality or performance result. The backend report requires an inventoried packed-weight conversion and bounded numerical checks before accepting model loading. The source worker has reported passing focused checks; integration verification remains pending.
+The research milestone at `8b4fd74` contains inspected primary sources, compatibility findings and implementation plans. It establishes no CUDA, model quality or performance result. The backend report requires an inventoried packed-weight conversion and bounded numerical checks before accepting model loading.
+
+The coordinator reviewed source worker commit `72d9ea5c0fb4c8525cbe1190e5b71eeaf1c26122`, integrated it and reran the required locked commands on Python 3.11.18. All 64 source tests passed. Ruff lint, Ruff format, strict mypy and whitespace checks passed. The worker also built and inspected the wheel and source archive and exercised the built wheel without site packages. These results establish the pure source and package milestone. They establish no model result. Configuration ownership now passes to the backend worker; package exports remain coordinator-owned.
 
 ## Findings considered and rejected
 

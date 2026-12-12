@@ -4,7 +4,7 @@ Editable LLM inference research by Shaligram Labs.
 
 Emend investigates whether a frozen recurrent LLM can revise its memory after interacting context deletions at lower total cost than replaying the retained context.
 
-The repository currently contains the research plan, proposed architecture, and Python interface sketches. The runtime is not implemented. Model compatibility, repair quality, and performance remain unverified.
+The exact source module is implemented. It seals original token blocks, derives cumulative deletion revisions, and checks requests before model work. The model backend and replay runner are in progress. Model compatibility, repair quality, and performance remain unverified.
 
 ## Research question
 
@@ -29,8 +29,23 @@ Compare the complete workload against tuned checkpoint replay, Unwrite, matched 
 | [Interface sketch](sketch/contracts.pyi) | Declarations for the proposed API. |
 | [Example manifest](sketch/run.example.json) | Draft experiment choices and unresolved fields. |
 | [Glossary](GLOSSARY.md) | Domain terms used throughout the project. |
+| [Implementation status](plans/README.md) | Milestone evidence, ownership and current gates. |
 
-## First milestone
+## Development
+
+The core package requires Python 3.11 or later and has no third-party runtime dependencies. Use the locked development environment for its focused checks:
+
+```sh
+uv sync --locked --python 3.11
+uv run --locked pytest tests/test_context.py
+uv run --locked ruff check src/emend/context.py src/emend/__init__.py tests/test_context.py
+uv run --locked ruff format --check src/emend/context.py src/emend/__init__.py tests/test_context.py
+uv run --locked mypy src/emend/context.py src/emend/__init__.py
+```
+
+All 64 source tests and the listed static checks pass on Python 3.11.18. The [source tests](tests/test_context.py) include retained token examples, cumulative deletion orders, invalid revisions and a token-boundary counterexample. These checks cover token bookkeeping and packaging.
+
+## Next milestone
 
 Build a replay-only runner for the pinned Gated DeltaNet checkpoint. Establish model loading, exact retained-token semantics, complete state cloning, and cleanup before attempting learned repair. Then measure the frozen model's task ability and the correction representation's capacity.
 
