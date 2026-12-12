@@ -13,7 +13,7 @@ The coordinator reviews evidence, integrates separate contributions and pushes v
 | Backend | Pinned model loading and complete state ownership | Real short forward pass, state inventory, independent cache copies and continuation checks | Reviewed, integrated and bounded CUDA checks passed |
 | Replay | One complete replay-only study | Answers, accepted revisions, failures, partial costs, skipped events and teardown evidence | Real CUDA smoke passed operational checks; timer and grouped-error cleanup checks pass |
 | Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Original attempt reached the resource deadline; partial evidence retained, task quality unresolved |
-| Execution recovery | Exact token execution under the unchanged assay limits | Eager/graph equality, private workspace ownership, complete costs and refreshed source evidence | [Long parity stopped at its deadline](../docs/execution-recovery.md); boundary validation candidate reviewed with 91 backend CPU tests, complete CUDA gates and resource case pending |
+| Execution recovery | Exact token execution under the unchanged assay limits | Eager/graph equality, private workspace ownership, complete costs and refreshed source evidence | [Both long parity attempts stopped at their deadlines](../docs/execution-recovery.md); complete CUDA gates and assay resource case remain unresolved |
 | Representation | Oracle correction capacity and usable gradients | Recurrent and convolution corrections, query fidelity and measured resource use | Pending usable task ability and a reviewed resource decision |
 | Learned comparison | Factual descriptors and joint, additive and pooled repairs | Matched observations and budgets, tuned replay comparison, complete workload costs | Pending representation and resource evidence |
 | Closeout | Reproducible commands and supported research conclusions | Improvement review, prose review, clean checks and remote milestone commits | Continuous |
@@ -78,6 +78,17 @@ The original attempt ended with task quality unresolved. The user then instructe
 Coordinator v6 independently reviewed the production graph and accounting contributions. The [backend review and resolution](reviews/token-graph-backend-v6.md) covers ordered capture and stream cleanup failures. The [accounting review and resolution](reviews/token-graph-accounting-v6.md) covers required preparation evidence, persistent scope inexactness and readable interrupted child reports. Both contributions and their corrections are integrated locally at `c24b616`. All 135 focused study/assay cases and 49 backend CPU cases pass, along with Ruff, formatting, strict core and optional typing, and whitespace checks. Model imports were blocked for the core checks, and CUDA was hidden for the backend checks. The original report remains readable with its pinned hashes unchanged. The production candidate still needs the declared longer exactness, resource and refreshed prerequisite checks before the verified execution milestone can be pushed or a fresh assay can start.
 
 Coordinator v8 integrated the [reviewed boundary validation change](reviews/token-graph-backend-v8.md) and its pool-retention correction at `fb09a46`. All 91 focused backend CPU tests, strict optional typing, lint, formatting and whitespace checks pass on those exact bytes. The separate source-bound diagnostic completed all model work but failed terminal validation at an empty-tuple/list boundary. Its raw observations retain three whole-input numerical failures, all segmented comparisons within bounds and twelve exact 128-token answers. Both that failed attempt and the earlier deadline-limited graph parity remain unchanged. The [investigation record](../docs/execution-recovery.md) states the evidence and limits. This source and evidence milestone does not satisfy the verified execution gate or admit a fresh assay. The coordinator retains sole integration, release and push authority.
+
+Coordinator v9 reviewed and released the fresh integrated parity once. It
+stopped at the fixed operation deadline with 33 of 40 pairs and 41 of 48 exact
+comparisons, all 16 full 128-token answer sides and 37,281 completed inputs.
+The strict inspector accepted failed evidence. Independent scalar checks
+confirmed storage and process closure. The fastest observed graph replay rate
+still projects 2,549.85 seconds for assay replay alone, beyond the unchanged
+1,800-second budget. This is an extrapolation, not a full-assay measurement.
+Preflight, replay prerequisites and task gates remain closed. The coordinator
+retains the failed evidence and a focused known-token queue feasibility proposal
+under Plan 005. That proposal has no implementation or model-execution result.
 
 ## Findings considered and rejected
 

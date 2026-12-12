@@ -1,9 +1,9 @@
 # Execution recovery investigation
 
 The production graph candidate has not passed the complete execution gate.
-The long parity attempt stopped at its fixed deadline. A separate efficient
+Both long parity attempts stopped at their fixed deadlines. A separate efficient
 replay diagnostic completed its model work but failed terminal validation.
-Both original failed reports remain immutable. The reviewed boundary
+All failed reports remain immutable. The reviewed boundary
 validation change is integrated for continued verification. No fresh assay,
 representation or learned stage is admitted by this milestone.
 
@@ -35,6 +35,60 @@ original rejection remains retained. Generic kernel names and correlated
 control families do not uniquely attribute graph cost. Even optimistic
 subtraction of the correlated state-check family did not justify assay fit.
 Kineto IPC warnings remain in the evidence.
+
+## Integrated boundary validation parity
+
+Coordinator v9 released one fresh full parity attempt on clean root
+`0d8455f31bcb1535233ea0cac5769576e6c4ffc4`. Its binding directly checks the
+integrated backend and preserves all 311 historical artifacts. Before release,
+two independent reviewers found four defects in the new verification scripts.
+The corrected scripts admit preparation before event creation, preserve source
+completion bookkeeping, reject terminal errors in successful reports and
+reconcile prepared ledgers with complete workspace inventories. A separate
+598-second final hash cutoff preserves time for bounded terminal publication.
+All 28 scalar acceptance controls and 69 rejection controls passed.
+
+The launcher exited 3 after 591.864952614 seconds. The 590-second operation
+deadline interrupted the eager side of the final heldout 1,673-input repetition.
+The graph side completed. The report retains 33 of 40 completed pairs and
+41 of 48 byte-exact comparisons. Every retained comparison covers all 96 fields,
+full logits and 26 cursors. All 16 answer sides reached 128 tokens with exact
+paired IDs and stopping reasons. Attempted and completed inputs both totaled
+37,281, including four preparation inputs. Six lifecycle pairs and mutation
+coverage were not reached. Full parity remains failed.
+
+The bound scalar inspector ran once and exited zero. It accepted internally
+consistent failed evidence with `gate_passed=false`. Both opened scopes closed
+with zero live handles, state bytes, readout bytes, workspace bytes and graphs.
+Both graph pools cleared. Shared close released the model with no live scopes.
+The launcher, child, inspector and owned process group were absent after
+collection. The supervisor's final NVIDIA query returned no compute process.
+No cleanup errors occurred. The coordinator independently checked 364 artifact
+identities, retained comparisons, work counts, resources and process absence.
+
+Host lifetime high-water memory was 1,811,124,224 bytes. CUDA allocated and
+reserved peaks were 1,035,064,320 and 1,178,599,424 bytes. The minimum retained
+available host and free CUDA observations were 2,252,210,176 and 4,864,344,064
+bytes. Teardown allocator observations remained 17,956,864 allocated and
+1,069,547,520 reserved bytes, separate from zero owned storage. All memory
+ceilings and live reserves passed. Artifact bytes before final closeout totaled
+58,655,101, below the fixed 67,108,864-byte ceiling.
+
+Ten completed long graph replays took 8.772974988 through 8.801973939 seconds,
+with a median of 8.7853966625 seconds. Eight graph answers consumed 130 inputs
+and emitted 128 tokens each. Their times were 1.083401686 through 1.220229439
+seconds, with a median of 1.1132967585 seconds. Cold load took 6.340671593
+seconds. The graph scope's preparation took 0.316480668 seconds inside its
+first timed operation. Every completed and failed timed side remains retained.
+
+These synchronized wrapper intervals include nested controls. They come from
+two synthetic streams in one incomplete verification run. The eager reference
+was not tuned, and this run measured no GPU durations. They support no speedup
+or implementation-winner claim. Scaling the fastest long graph replay rate to
+486,254 assay replay inputs projects 2,549.85 seconds for replay alone. That
+conditional extrapolation omits answers and other costs and supplies no fit
+case under 1,800 seconds. It is not a lower bound or an impossibility proof.
+No retry, preflight, replay prerequisite or assay followed this attempt.
 
 ## Existing efficient-policy diagnostic
 
@@ -96,11 +150,21 @@ part of the source repository.
 | `efficient-policy-diagnostic-v1/run-001/receipt.json` | `ba0a967cd52f766a08d1ca8bf2e1a9838b417eddc7457021d125c87d5580bfbc` |
 | `efficient-policy-diagnostic-v1/inspection-001.json` | `21793f3e6dcc2d18f5a35905ea15ea8dcc2e7f4d358ffd50ec4bba25fa6f5958` |
 | `efficient-policy-diagnostic-v1/closeout-001.json` | `fe09e7e08b820b455558b3a1211eb63714935ac5d9548d4a5a1cabd610f78ac0` |
+| `integrated-graph-verification-v2/binding.json` | `c33bbf9ee252740029944865db11bb8870b60602b8ea974a23d13aa4ae64cc99` |
+| `integrated-graph-verification-v2/construction-seal-001.json` | `111ea982b3c34b2e435eeb9754b7b89ac59ef931f30b9c8d51b199b8cbac5f0d` |
+| `integrated-graph-verification-v2/parity-001/report.json` | `d97ee8826a0274b844349e7169fd3cb496544a91cb36468d5809983f2b96d46f` |
+| `integrated-graph-verification-v2/parity-001/receipt.json` | `e4633a810582636cae30e4eba245a5f66e0190dd43de3b6e2df2fd2f11158199` |
+| `integrated-graph-verification-v2/inspection-001.json` | `2e1db3e9fcd1a4caac813d4685518ecdc7339ab645a3ca2f3bd90cb716f7e9ae` |
+| `integrated-graph-verification-v2/execution-closeout-001.json` | `3e5fd1aeb8f7b03216e4302c1e465bee1d1e8132426abf9e012606d0b5af050d` |
+| `integrated-graph-verification-v2/operation-costs-001.json` | `b54ede11947a9077a12e3c6b268aabf924a2bc7e224627bf89b984708088ebee` |
 
 The coordinator audited 328 artifact identities, the component comparisons,
 resource bounds and fresh process absence. The separate scalar audit remains
 under `.cache/coordinator/efficient-review-v8-001/`. It preserves the failed
 status and grants no new execution authority.
+The integrated parity audit remains under
+`.cache/coordinator/verification-review-v9-001/`. Generated artifacts remain
+immutable after source-freeze release.
 
 ## Remaining gates
 
@@ -119,3 +183,12 @@ The original assay resource failure remains ineligible for version two.
 Representation, injection, gradients, descriptors and learned methods remain
 gated on usable task evidence. Future learned-cost comparisons require tuned
 efficient replay with a justified quality and numerical policy.
+
+A focused read-only review identified a bounded known-token queue as an
+eligible feasibility investigation under Plan 005. It would submit the existing
+single-token graph on ordered known replay inputs and retain every finite-logit
+flag before a blocking decision. It needs explicit attempted, physically
+completed, valid-prefix and unknown-work receipts, complete owned buffer
+accounting and safe drain/reset behavior. No queued implementation or model
+run is established by this review. Exact prototype construction and scalar
+failure controls come before any separate release.

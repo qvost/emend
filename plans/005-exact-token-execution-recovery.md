@@ -27,9 +27,14 @@
   in progress. Their exact commands require new source and resource bindings.
 - The [execution investigation](../docs/execution-recovery.md) retains the
   deadline-limited long parity, separate profiler and failed efficient-policy
-  diagnostic. The boundary validation candidate is reviewed and integrated for
-  further verification. Complete parity, a resource case and refreshed
-  prerequisites remain required before the verified execution milestone.
+  diagnostic. The integrated boundary validation attempt also stopped at its
+  fixed deadline with 33 of 40 pairs and 41 of 48 exact comparisons. Its
+  scalar inspection and cleanup passed as failed evidence. Measured replay
+  rates still supply no full-assay fit case. A bounded known-token queue is
+  eligible for separate prototype construction under the aggregation contract
+  below. No queued execution is yet verified. Complete parity, a resource case
+  and refreshed prerequisites remain required before the verified execution
+  milestone.
 
 ## Why this work is next
 
