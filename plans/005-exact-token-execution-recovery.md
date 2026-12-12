@@ -25,6 +25,11 @@
   23 exact checks and clean process teardown. Its bound command and receipts are
   retained. Production implementation and the longer/source-bound checks remain
   in progress. Their exact commands require new source and resource bindings.
+- The [execution investigation](../docs/execution-recovery.md) retains the
+  deadline-limited long parity, separate profiler and failed efficient-policy
+  diagnostic. The boundary validation candidate is reviewed and integrated for
+  further verification. Complete parity, a resource case and refreshed
+  prerequisites remain required before the verified execution milestone.
 
 ## Why this work is next
 
