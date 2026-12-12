@@ -148,6 +148,10 @@ The bounded implementation scope, after prototype review, is:
 
 - `src/emend/backend.py` for the private execution path and lifecycle.
 - `tests/test_backend.py` for focused ownership, accounting and failure cases.
+- `src/emend/study.py`, `src/emend/assay.py`, `tests/test_study.py` and
+  `tests/test_assay.py` only for the separately reviewed
+  [preparation accounting persistence](reviews/token-graph-accounting-v5.md).
+  Preserve the existing aggregate cap and validate graph ownership on close.
 - `examples/model_preflight.py` only if the existing numerical gate needs to
   expose exact eager/graph comparisons. Record a concrete diff before using
   this exception. A separate prototype stays in a coordinator-approved ignored
@@ -157,10 +161,10 @@ The bounded implementation scope, after prototype review, is:
 
 No new public API, backend registry, descriptor, correction injector, trainer,
 generic resumable runner or alternate task belongs in this implementation.
-Do not edit `assay.py`, task construction, scoring, fixture splits, thresholds,
-resource constants, configuration, dependency locks or the pinned kernel
-package to make the attempt pass. An unexpected need to change these requires
-a separate concrete review of the proposed change.
+The accounting exception above does not permit changes to task construction,
+scoring, fixture splits, thresholds, resource constants, configuration,
+dependency locks or the pinned kernel package. An unexpected need to change
+these requires a separate concrete review of the proposed change.
 
 BLANK searches for recurrent inference execution and CUDA graph replay found
 no matching backend block. Joint discovery returned a Convex action component,
