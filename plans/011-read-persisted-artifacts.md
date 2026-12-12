@@ -13,7 +13,8 @@
 - Depends on Plan 007 and Plan 009, both integrated.
 - Category: direction.
 - Planned at `55f8c7e2fdb167ff7c1d3bddf2b3dfbfe0e12c59`, 12 December 2026.
-- Implementation is not started. The user waived routine Plannotator approval.
+- Implementation passed independent review and coordinator verification.
+  The user waived routine Plannotator approval.
 
 ## Why this matters
 
@@ -298,16 +299,16 @@ the focused checks before integration.
 
 ## Done criteria
 
-- [ ] `read_stored_artifact` returns exact persisted bytes after publisher close.
-- [ ] New tests prove no-write operation under denied mutation entry points.
-- [ ] No-follow parent traversal and nonblocking regular-file leaf checks pass.
-- [ ] Both identities and limits reject malformed or altered data before return.
-- [ ] Ordered cleanup controls preserve primary and all attempted-close errors.
-- [ ] Instance read retains lock, held descriptor, closed and exact-parent rules.
-- [ ] Every added test is selected by `persisted or read_` and passes.
-- [ ] Strict mypy, Ruff, format and whitespace commands pass.
-- [ ] Only the two in-scope source/test files changed in the executor worktree.
-- [ ] Coordinator review, integration and status update remain explicit steps.
+- [x] `read_stored_artifact` returns exact persisted bytes after publisher close.
+- [x] New tests prove no-write operation under denied mutation entry points.
+- [x] No-follow parent traversal and nonblocking regular-file leaf checks pass.
+- [x] Both identities and limits reject malformed or altered data before return.
+- [x] Ordered cleanup controls preserve primary and all attempted-close errors.
+- [x] Instance read retains lock, held descriptor, closed and exact-parent rules.
+- [x] Every added test is selected by `persisted or read_` and passes.
+- [x] Strict mypy, Ruff, format and whitespace commands pass.
+- [x] Only the two in-scope source/test files changed in the executor worktree.
+- [x] Coordinator reviewed and integrated the exact verified files and status.
 
 ## STOP conditions
 
@@ -343,3 +344,21 @@ traversal, nonblocking leaf opens, bounded identity checks or ordered cleanup.
 It also confirmed the instance reader's held-descriptor and locking rules.
 The coordinator rechecked both source hashes after Plan 010 integration. They
 are unchanged. No implementation or scientific result follows from this review.
+
+## Coordinator implementation review
+
+The separate read-only reviewer and coordinator inspected every source and
+test hunk. Neither found a blocker. Both independently passed 156 focused
+tests, with 34 deselected. The coordinator also passed the exact strict mypy,
+Ruff, format and whitespace commands above. AST comparison confirmed that
+all preexisting definitions except `ArtifactStore.read` remain unchanged,
+including writer operations and all 31 prior test functions and classes.
+
+The integrated source SHA-256 is
+`ad2df78e3e93a8fc4592c38c7f9109f617d9df232042df95b29c83bc8889b1d1`.
+The integrated test SHA-256 is
+`bb8f9c16cefadeb85e02b3ccf2f0c9de0b613a0551b914ceffd9caf34faa8940`.
+The coordinator checked byte equality after copying only those two files.
+The reader remains private. Caller integration, receipt trust, allowed roots,
+semantic validation, complete failure retention and scientific gates remain
+separate work. No model command or CUDA operation ran for this milestone.

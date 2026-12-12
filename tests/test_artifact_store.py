@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
+import threading
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Never, cast
@@ -21,6 +24,7 @@ from emend._artifact_store import (
     Inventory,
     StoredArtifact,
     TerminalReason,
+    read_stored_artifact,
 )
 
 _PAYLOAD = b'{"kind":"opaque","value":[1,2,3]}\n'
@@ -53,6 +57,41 @@ def publish(store: ArtifactStore, payload: bytes = _PAYLOAD) -> StoredArtifact:
 
 def terminal_document(path: Path) -> dict[str, object]:
     return cast(dict[str, object], json.loads(path.read_bytes().rstrip(b" ")))
+
+
+@pytest.fixture
+def persisted_store(tmp_path: Path) -> Iterator[tuple[ArtifactStore, StoredArtifact]]:
+    root = tmp_path / "owned"
+    root.mkdir()
+    store = make_store(root)
+    try:
+        yield store, publish(store)
+    finally:
+        store.close()
+
+
+@pytest.fixture(params=["module", "instance"])
+def persisted_reader(
+    request: pytest.FixtureRequest,
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+) -> Callable[..., bytes]:
+    store, _ = persisted_store
+    return read_stored_artifact if request.param == "module" else store.read
+
+
+def persisted_forbidden(*args: object, **kwargs: object) -> Never:
+    pytest.fail("persisted reader reached a forbidden operation")
+
+
+def persisted_snapshot(root: Path) -> tuple[tuple[str, int | None, str | None], ...]:
+    return tuple(
+        (
+            str(path.relative_to(root)),
+            path.stat().st_size if path.is_file() else None,
+            hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None,
+        )
+        for path in sorted(root.rglob("*"))
+    )
 
 
 def test_publish_and_read_preserve_opaque_bytes_and_both_identities(
@@ -737,3 +776,894 @@ def test_close_attempts_every_descriptor_and_preserves_failure_order(
     assert isinstance(cause, BaseExceptionGroup)
     assert len(cause.exceptions) == 2
     store.close()
+
+
+@pytest.mark.parametrize("payload", [b"", bytes(range(256)), b'{ "z": 1, "a": 2 }\n'])
+def test_persisted_read_returns_exact_bytes_after_publisher_close(
+    tmp_path: Path, payload: bytes
+) -> None:
+    root = tmp_path / "owned"
+    root.mkdir()
+    store = make_store(root)
+    try:
+        artifact = publish(store, payload)
+    finally:
+        store.close()
+    assert (
+        read_stored_artifact(
+            artifact,
+            stored_limit=artifact.stored.bytes,
+            decoded_limit=max(1, artifact.decoded.bytes),
+        )
+        == payload
+    )
+
+
+def test_persisted_instance_closed_rejection_precedes_new_metadata_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "owned"
+    root.mkdir()
+    store = make_store(root)
+    artifact = publish(store)
+    store.close()
+
+    def forbidden(*args: object, **kwargs: object) -> Never:
+        pytest.fail("closed reader reached file I/O or codec")
+
+    monkeypatch.setattr(os, "open", forbidden)
+    monkeypatch.setattr(codec, "decode_artifact", forbidden)
+    for stored_limit, decoded_limit in ((False, 0), (1, 1)):
+        with pytest.raises(
+            ArtifactStoreError, match="artifact store is closed"
+        ) as caught:
+            store.read(artifact, stored_limit=stored_limit, decoded_limit=decoded_limit)
+        assert caught.value.reason_code == "closed"
+
+
+def test_persisted_instance_foreign_output_rejection_precedes_receipt_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "owned"
+    root.mkdir()
+    store = make_store(root)
+    try:
+        artifact = replace(
+            publish(store), path=str(tmp_path / "foreign" / "report.bin")
+        )
+
+        def forbidden(*args: object, **kwargs: object) -> Never:
+            pytest.fail("foreign output reader reached file I/O or codec")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", forbidden)
+            patch.setattr(codec, "decode_artifact", forbidden)
+            with pytest.raises(
+                ArtifactStoreError, match="outside this output"
+            ) as caught:
+                store.read(artifact, stored_limit=1, decoded_limit=1)
+            assert caught.value.reason_code == "invalid_argument"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "payload", [b"", bytes(range(256)), b'{ "z": 1,\r\n"a": 2 }\n']
+)
+def test_persisted_reconstructed_receipt_performs_no_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: bytes
+) -> None:
+    root = tmp_path / "owned"
+    root.mkdir()
+    store = make_store(root)
+    try:
+        artifact = publish(store, payload)
+        path, encoding = artifact.path, artifact.encoding
+        stored_bytes, stored_hash = artifact.stored.bytes, artifact.stored.sha256
+        decoded_bytes, decoded_hash = artifact.decoded.bytes, artifact.decoded.sha256
+    finally:
+        store.close()
+    del artifact, store
+    receipt = StoredArtifact(
+        path,
+        encoding,
+        ByteIdentity(stored_bytes, stored_hash),
+        ByteIdentity(decoded_bytes, decoded_hash),
+    )
+    before = persisted_snapshot(root)
+    real_open = os.open
+    opened: list[tuple[str, int, int | None]] = []
+
+    def readonly_open(
+        path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        assert flags & os.O_ACCMODE == os.O_RDONLY
+        assert not flags & (os.O_CREAT | os.O_EXCL | os.O_TRUNC | os.O_APPEND)
+        assert flags & os.O_TMPFILE != os.O_TMPFILE
+        assert flags & os.O_NOFOLLOW
+        opened.append((path, flags, dir_fd))
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ArtifactStore, "create", persisted_forbidden)
+        patch.setattr(ArtifactStore, "inventory", persisted_forbidden)
+        patch.setattr(ArtifactStore, "publish", persisted_forbidden)
+        patch.setattr(ArtifactStore, "terminal", persisted_forbidden)
+        patch.setattr(store_module, "_scan", persisted_forbidden)
+        patch.setattr(store_module, "_open_directory", persisted_forbidden)
+        patch.setattr(codec, "encode_artifact", persisted_forbidden)
+        patch.setattr("builtins.open", persisted_forbidden)
+        patch.setattr("io.open", persisted_forbidden)
+        for name in (
+            "mkdir",
+            "makedirs",
+            "write",
+            "pwrite",
+            "writev",
+            "pwritev",
+            "posix_fallocate",
+            "ftruncate",
+            "truncate",
+            "link",
+            "unlink",
+            "remove",
+            "rename",
+            "replace",
+            "rmdir",
+            "fsync",
+            "fdatasync",
+        ):
+            patch.setattr(os, name, persisted_forbidden)
+        patch.setattr(os, "open", readonly_open)
+        assert (
+            read_stored_artifact(
+                receipt, stored_limit=stored_bytes, decoded_limit=max(1, decoded_bytes)
+            )
+            == payload
+        )
+    assert opened[0][0] == os.sep and opened[0][2] is None
+    assert [item[0] for item in opened] == [*Path(path).parent.parts, Path(path).name]
+    assert all(flags & os.O_DIRECTORY for _, flags, _ in opened[:-1])
+    assert opened[-1][1] & os.O_NONBLOCK
+    assert persisted_snapshot(root) == before
+
+
+@pytest.mark.parametrize("limit_name", ["stored_limit", "decoded_limit"])
+@pytest.mark.parametrize("bad_limit", [True, False, 0, -1, 1.5, "100", None])
+def test_persisted_limits_reject_invalid_values_before_io(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    persisted_reader: Callable[..., bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    limit_name: str,
+    bad_limit: object,
+) -> None:
+    _, artifact = persisted_store
+    limits = {"stored_limit": 100_000, "decoded_limit": 100_000}
+    limits[limit_name] = cast(int, bad_limit)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", persisted_forbidden)
+        patch.setattr(codec, "decode_artifact", persisted_forbidden)
+        with pytest.raises(
+            ArtifactStoreError, match=f"{limit_name} must be a positive integer"
+        ) as caught:
+            persisted_reader(artifact, **limits)
+        assert caught.value.reason_code == "invalid_argument"
+
+
+@pytest.mark.parametrize("identity_name", ["stored", "decoded"])
+def test_persisted_declared_lengths_reject_overflow_before_io(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    persisted_reader: Callable[..., bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    identity_name: str,
+) -> None:
+    _, artifact = persisted_store
+    limits = {"stored_limit": 100_000, "decoded_limit": 100_000}
+    identity = artifact.stored if identity_name == "stored" else artifact.decoded
+    limits[f"{identity_name}_limit"] = identity.bytes - 1
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", persisted_forbidden)
+        patch.setattr(codec, "decode_artifact", persisted_forbidden)
+        with pytest.raises(
+            ArtifactStoreError, match=f"{identity_name} receipt exceeds"
+        ) as caught:
+            persisted_reader(artifact, **limits)
+        assert caught.value.reason_code == "invalid_argument"
+
+
+@pytest.mark.parametrize("bad_receipt", ["object", "subclass", "encoding"])
+def test_persisted_requires_exact_receipt_and_encoding(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    persisted_reader: Callable[..., bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    bad_receipt: str,
+) -> None:
+    _, artifact = persisted_store
+
+    class ReceiptSubclass(StoredArtifact):
+        pass
+
+    receipt: object = object()
+    if bad_receipt == "subclass":
+        receipt = ReceiptSubclass(
+            artifact.path, artifact.encoding, artifact.stored, artifact.decoded
+        )
+    elif bad_receipt == "encoding":
+        receipt = replace(artifact)
+        object.__setattr__(receipt, "encoding", "raw")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", persisted_forbidden)
+        patch.setattr(codec, "decode_artifact", persisted_forbidden)
+        with pytest.raises(ArtifactStoreError) as caught:
+            persisted_reader(receipt, stored_limit=100_000, decoded_limit=100_000)
+        assert caught.value.reason_code == "invalid_argument"
+
+
+@pytest.mark.parametrize(
+    "name", [".emend-terminal.json", ".emend-stage-x", "a b", "é", "x" * 129]
+)
+def test_persisted_validates_basename_before_declared_lengths(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    persisted_reader: Callable[..., bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+) -> None:
+    _, artifact = persisted_store
+    artifact = replace(artifact, path=str(Path(artifact.path).with_name(name)))
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", persisted_forbidden)
+        patch.setattr(codec, "decode_artifact", persisted_forbidden)
+        with pytest.raises(ArtifactStoreError, match="artifact name must be") as caught:
+            persisted_reader(artifact, stored_limit=1, decoded_limit=1)
+        assert caught.value.reason_code == "invalid_argument"
+
+
+@pytest.mark.parametrize("capability", ["O_NOFOLLOW", "O_NONBLOCK"])
+def test_persisted_rejects_missing_safe_leaf_capability_before_io(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    persisted_reader: Callable[..., bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    capability: str,
+) -> None:
+    _, artifact = persisted_store
+    with monkeypatch.context() as patch:
+        patch.delattr(os, capability)
+        patch.setattr(os, "open", persisted_forbidden)
+        with pytest.raises(ArtifactStoreError, match="unavailable") as caught:
+            persisted_reader(artifact, stored_limit=100_000, decoded_limit=100_000)
+        assert caught.value.reason_code == "invalid_argument"
+
+
+def test_persisted_rejects_missing_safe_directory_capability_before_io(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, artifact = persisted_store
+    with monkeypatch.context() as patch:
+        patch.delattr(os, "O_DIRECTORY")
+        patch.setattr(os, "open", persisted_forbidden)
+        with pytest.raises(
+            ArtifactStoreError, match="safe directory descriptors are unavailable"
+        ) as caught:
+            read_stored_artifact(artifact, stored_limit=100_000, decoded_limit=100_000)
+        assert caught.value.reason_code == "invalid_argument"
+
+
+@pytest.mark.parametrize("identity_name", ["stored", "decoded"])
+@pytest.mark.parametrize("field", ["length", "hash"])
+def test_persisted_checks_both_receipt_lengths_and_hashes(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    persisted_reader: Callable[..., bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    identity_name: str,
+    field: str,
+) -> None:
+    _, artifact = persisted_store
+    identity = artifact.stored if identity_name == "stored" else artifact.decoded
+    altered = ByteIdentity(
+        identity.bytes + (field == "length"),
+        "0" * 64 if field == "hash" else identity.sha256,
+    )
+    artifact = (
+        replace(artifact, stored=altered)
+        if identity_name == "stored"
+        else replace(artifact, decoded=altered)
+    )
+    with monkeypatch.context() as patch:
+        if identity_name == "stored":
+            patch.setattr(codec, "decode_artifact", persisted_forbidden)
+            if field == "length":
+                patch.setattr(os, "read", persisted_forbidden)
+        with pytest.raises(
+            ArtifactStoreError, match=f"{identity_name} artifact identity differs"
+        ) as caught:
+            persisted_reader(artifact, stored_limit=100_000, decoded_limit=100_000)
+        assert caught.value.reason_code == "identity_mismatch"
+
+
+@pytest.mark.parametrize(
+    "stream",
+    ["malformed", "truncated-header", "truncated-stream", "trailing", "expansion"],
+)
+def test_persisted_uses_actual_codec_after_matching_stored_identity(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    persisted_reader: Callable[..., bytes],
+    stream: str,
+) -> None:
+    _, artifact = persisted_store
+    path = Path(artifact.path)
+    original = path.read_bytes()
+    decoded_limit = 100_000
+    if stream == "malformed":
+        encoded = original[:49] + b"not a zlib stream"
+    elif stream == "truncated-header":
+        encoded = original[:48]
+    elif stream == "truncated-stream":
+        encoded = original[:-1]
+    elif stream == "trailing":
+        encoded = original + b"\0"
+    else:
+        payload = b"x" * 200_000
+        encoded = codec.encode_artifact(
+            payload, stored_limit=100_000, decoded_limit=len(payload)
+        )
+        decoded_limit = 100
+        artifact = replace(
+            artifact, decoded=ByteIdentity(1, hashlib.sha256(b"x").hexdigest())
+        )
+    path.write_bytes(encoded)
+    artifact = replace(
+        artifact, stored=ByteIdentity(len(encoded), hashlib.sha256(encoded).hexdigest())
+    )
+    with pytest.raises(ArtifactStoreError, match="artifact decoding failed") as caught:
+        persisted_reader(
+            artifact, stored_limit=len(encoded), decoded_limit=decoded_limit
+        )
+    assert caught.value.reason_code == "codec_failed"
+    assert isinstance(caught.value.__cause__, codec.ArtifactCodecError)
+
+
+@pytest.mark.parametrize("leaf", ["missing", "symlink", "directory", "fifo"])
+def test_persisted_rejects_hostile_leaf_without_blocking(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    persisted_reader: Callable[..., bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    leaf: str,
+) -> None:
+    _, artifact = persisted_store
+    path = Path(artifact.path)
+    target = path.with_name("target.bin")
+    path.rename(target)
+    if leaf == "symlink":
+        path.symlink_to(target)
+    elif leaf == "directory":
+        path.mkdir()
+    elif leaf == "fifo":
+        os.mkfifo(path)
+    real_open = os.open
+    opened_leaf = False
+
+    def check_leaf_flags(
+        name: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        nonlocal opened_leaf
+        if name == path.name:
+            assert flags & os.O_NONBLOCK
+            assert flags & os.O_NOFOLLOW
+            assert flags & os.O_ACCMODE == os.O_RDONLY
+            assert dir_fd is not None
+            opened_leaf = True
+        return real_open(name, flags, mode, dir_fd=dir_fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", check_leaf_flags)
+        patch.setattr(os, "read", persisted_forbidden)
+        patch.setattr(codec, "decode_artifact", persisted_forbidden)
+        with pytest.raises(ArtifactStoreError) as caught:
+            persisted_reader(artifact, stored_limit=100_000, decoded_limit=100_000)
+        assert caught.value.reason_code == "read_failed"
+    assert opened_leaf
+    if leaf in ("missing", "symlink"):
+        assert isinstance(caught.value.__cause__, OSError)
+    else:
+        assert str(caught.value) == "stored artifact is not a bounded regular file"
+
+
+def test_persisted_rejects_intermediate_symlink(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, artifact = persisted_store
+    output = Path(artifact.path).parent
+    moved = output.with_name("moved")
+    output.rename(moved)
+    output.symlink_to(moved, target_is_directory=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", persisted_forbidden)
+        with pytest.raises(ArtifactStoreError) as caught:
+            read_stored_artifact(artifact, stored_limit=100_000, decoded_limit=100_000)
+        assert caught.value.reason_code == "read_failed"
+        assert isinstance(caught.value.__cause__, OSError)
+    assert store.read(artifact, stored_limit=100_000, decoded_limit=100_000) == _PAYLOAD
+
+
+def test_persisted_initial_file_bound_precedes_receipt_mismatch(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    persisted_reader: Callable[..., bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, artifact = persisted_store
+    with Path(artifact.path).open("ab") as output:
+        output.write(b"growth")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", persisted_forbidden)
+        patch.setattr(codec, "decode_artifact", persisted_forbidden)
+        with pytest.raises(ArtifactStoreError) as caught:
+            persisted_reader(
+                artifact, stored_limit=artifact.stored.bytes, decoded_limit=100_000
+            )
+        assert caught.value.reason_code == "read_failed"
+
+
+@pytest.mark.parametrize("short_reads", [False, True])
+@pytest.mark.parametrize("exact_limits", [False, True])
+def test_persisted_read_requests_are_bounded_and_accept_short_reads(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    persisted_reader: Callable[..., bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    short_reads: bool,
+    exact_limits: bool,
+) -> None:
+    store, _ = persisted_store
+    payload = hashlib.shake_256(b"persisted-multiple-chunks").digest(160_000)
+    artifact = store.publish(
+        "large.bin", payload, stored_limit=170_000, decoded_limit=len(payload)
+    )
+    real_read = os.read
+    total = 0
+    requests: list[int] = []
+    decoder = codec.decode_artifact
+    decoded_calls: list[tuple[int, int]] = []
+    stored_limit = artifact.stored.bytes + (0 if exact_limits else 123)
+    decoded_limit = len(payload) + (0 if exact_limits else 456)
+
+    def bounded_read(descriptor: int, count: int) -> bytes:
+        nonlocal total
+        assert 0 < count <= min(65_536, stored_limit + 1 - total)
+        requests.append(count)
+        block = real_read(descriptor, min(count, 997) if short_reads else count)
+        total += len(block)
+        return block
+
+    def decode(encoded: bytes, *, stored_limit: int, decoded_limit: int) -> bytes:
+        decoded_calls.append((stored_limit, decoded_limit))
+        return decoder(encoded, stored_limit=stored_limit, decoded_limit=decoded_limit)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", bounded_read)
+        patch.setattr(codec, "decode_artifact", decode)
+        assert (
+            persisted_reader(
+                artifact, stored_limit=stored_limit, decoded_limit=decoded_limit
+            )
+            == payload
+        )
+    assert total == artifact.stored.bytes
+    assert len(requests) > 3
+    assert decoded_calls == [(stored_limit, decoded_limit)]
+
+
+@pytest.mark.parametrize(
+    "change", ["growth", "overflow", "truncation", "growth-at-eof", "truncation-at-eof"]
+)
+def test_persisted_rejects_size_changes_during_read(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    persisted_reader: Callable[..., bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    _, artifact = persisted_store
+    path = Path(artifact.path)
+    original = path.read_bytes()
+    real_read = os.read
+    requests: list[int] = []
+    total = 0
+    changed = False
+    stored_limit = artifact.stored.bytes if change == "overflow" else 100_000
+
+    def change_during_read(descriptor: int, count: int) -> bytes:
+        nonlocal total, changed
+        assert 0 < count <= min(65_536, stored_limit + 1 - total)
+        requests.append(count)
+        if not changed and not change.endswith("at-eof"):
+            path.write_bytes(
+                original[:-1] if change == "truncation" else original + b"growth"
+            )
+            changed = True
+        block = real_read(descriptor, count)
+        if not block and not changed:
+            path.write_bytes(
+                original[:-1] if change == "truncation-at-eof" else original + b"growth"
+            )
+            changed = True
+        total += len(block)
+        return block
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", change_during_read)
+        patch.setattr(codec, "decode_artifact", persisted_forbidden)
+        with pytest.raises(ArtifactStoreError) as caught:
+            persisted_reader(artifact, stored_limit=stored_limit, decoded_limit=100_000)
+        assert caught.value.reason_code == "read_failed"
+    assert changed and requests
+    assert total <= stored_limit + 1
+
+
+@pytest.mark.parametrize("phase", ["open", "fstat", "read", "decode"])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_persisted_faults_close_owned_descriptors_and_preserve_borrowed_parent(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    persisted_reader: Callable[..., bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    interrupted: bool,
+) -> None:
+    store, artifact = persisted_store
+    primary = (
+        KeyboardInterrupt() if interrupted else OSError("private operation detail")
+    )
+    real_open = os.open
+    real_close = os.close
+    acquired: list[int] = []
+    closed: list[int] = []
+    state = (
+        store._reserved_bytes,
+        store._reserved_entries,
+        store._stage_counter,
+        store._failed,
+        store._terminal_used,
+    )
+
+    def track_open(
+        name: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        if phase == "open" and name == Path(artifact.path).name:
+            raise primary
+        descriptor = real_open(name, flags, mode, dir_fd=dir_fd)
+        acquired.append(descriptor)
+        return descriptor
+
+    def track_close(descriptor: int) -> None:
+        closed.append(descriptor)
+        real_close(descriptor)
+
+    def fail(*args: object, **kwargs: object) -> Never:
+        raise primary
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", track_open)
+        patch.setattr(os, "close", track_close)
+        if phase in ("fstat", "read"):
+            patch.setattr(os, phase, fail)
+        elif phase == "decode":
+            patch.setattr(codec, "decode_artifact", fail)
+        if interrupted:
+            with pytest.raises(KeyboardInterrupt) as interruption:
+                persisted_reader(artifact, stored_limit=100_000, decoded_limit=100_000)
+            assert interruption.value is primary
+        else:
+            with pytest.raises(ArtifactStoreError) as caught:
+                persisted_reader(artifact, stored_limit=100_000, decoded_limit=100_000)
+            assert caught.value.reason_code == (
+                "codec_failed" if phase == "decode" else "read_failed"
+            )
+            assert caught.value.__cause__ is primary
+            assert str(caught.value) == (
+                "artifact decoding failed"
+                if phase == "decode"
+                else "stored artifact read failed"
+            )
+    assert closed == list(reversed(acquired))
+    assert store._output_fd not in closed
+    assert stat.S_ISDIR(os.fstat(store._output_fd).st_mode)
+    for descriptor in acquired:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+    assert state == (
+        store._reserved_bytes,
+        store._reserved_entries,
+        store._stage_counter,
+        store._failed,
+        store._terminal_used,
+    )
+    assert store.read(artifact, stored_limit=100_000, decoded_limit=100_000) == _PAYLOAD
+    assert store.inventory().stored_bytes == _TERMINAL_BYTES + artifact.stored.bytes
+    store.publish(
+        "after-read.bin", b"still writable", stored_limit=100_000, decoded_limit=100_000
+    )
+    assert Path(store.terminal(TerminalReason.interrupted).path).is_file()
+
+
+@pytest.mark.parametrize("fail_depth", [1, 3, -1])
+@pytest.mark.parametrize("close_faults", [False, True])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_persisted_partial_parent_traversal_retains_every_acquisition_and_fault(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    monkeypatch: pytest.MonkeyPatch,
+    fail_depth: int,
+    close_faults: bool,
+    interrupted: bool,
+) -> None:
+    _, artifact = persisted_store
+    parts = Path(artifact.path).parent.parts
+    depth = len(parts) - 1 if fail_depth == -1 else fail_depth
+    primary = (
+        KeyboardInterrupt() if interrupted else OSError("private traversal detail")
+    )
+    first_close = OSError("later acquired descriptor close")
+    last_close = OSError("earlier acquired descriptor close")
+    real_open = os.open
+    real_close = os.close
+    acquired: list[int] = []
+    closed: list[int] = []
+    open_calls: list[tuple[str, int | None]] = []
+
+    def partial_open(
+        name: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        assert not closed
+        open_calls.append((name, dir_fd))
+        assert name == parts[len(acquired)]
+        assert dir_fd == (acquired[-1] if acquired else None)
+        assert flags & os.O_DIRECTORY and flags & os.O_NOFOLLOW
+        assert flags & os.O_ACCMODE == os.O_RDONLY
+        if len(acquired) == depth:
+            raise primary
+        descriptor = real_open(name, flags, mode, dir_fd=dir_fd)
+        acquired.append(descriptor)
+        return descriptor
+
+    def close_then_fail(descriptor: int) -> None:
+        closed.append(descriptor)
+        real_close(descriptor)
+        if close_faults and descriptor == acquired[-1]:
+            raise first_close
+        if close_faults and descriptor == acquired[0]:
+            raise last_close
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", partial_open)
+        patch.setattr(os, "close", close_then_fail)
+        if interrupted and close_faults:
+            with pytest.raises(BaseExceptionGroup) as group:
+                read_stored_artifact(
+                    artifact, stored_limit=100_000, decoded_limit=100_000
+                )
+            cause: BaseException | None = group.value
+        elif interrupted:
+            with pytest.raises(KeyboardInterrupt) as interruption:
+                read_stored_artifact(
+                    artifact, stored_limit=100_000, decoded_limit=100_000
+                )
+            assert interruption.value is primary
+            cause = primary
+        else:
+            with pytest.raises(
+                ArtifactStoreError, match="stored artifact read failed"
+            ) as caught:
+                read_stored_artifact(
+                    artifact, stored_limit=100_000, decoded_limit=100_000
+                )
+            assert caught.value.reason_code == "read_failed"
+            cause = caught.value.__cause__
+    assert len(open_calls) == depth + 1
+    assert len(acquired) == depth
+    assert closed == list(reversed(acquired))
+    if close_faults:
+        assert isinstance(cause, BaseExceptionGroup)
+        expected = (
+            (primary, first_close) if depth == 1 else (primary, first_close, last_close)
+        )
+        assert cause.exceptions == expected
+    else:
+        assert cause is primary
+    for descriptor in acquired:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+
+
+class PersistedUnprintableError(OSError):
+    def __str__(self) -> str:
+        raise AssertionError("exception text must not be rendered")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "success",
+        "read",
+        "decode",
+        "store",
+        "decode-store",
+        "interrupt",
+        "close-interrupt",
+    ],
+)
+def test_persisted_cleanup_groups_keep_primary_and_every_close_fault_in_order(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    persisted_reader: Callable[..., bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    store, artifact = persisted_store
+    if failure == "interrupt":
+        primary: BaseException = KeyboardInterrupt()
+    elif failure in ("store", "decode-store"):
+        primary = ArtifactStoreError(
+            "identity_mismatch", "stored artifact identity differs"
+        )
+    else:
+        primary = PersistedUnprintableError()
+    real_open = os.open
+    real_close = os.close
+    acquired: list[int] = []
+    closed: list[int] = []
+    close_failures: list[BaseException] = []
+
+    def track_open(
+        name: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        descriptor = real_open(name, flags, mode, dir_fd=dir_fd)
+        acquired.append(descriptor)
+        return descriptor
+
+    def close_then_fail(descriptor: int) -> None:
+        closed.append(descriptor)
+        real_close(descriptor)
+        if descriptor in (acquired[-1], acquired[0]):
+            error = (
+                KeyboardInterrupt()
+                if failure == "close-interrupt"
+                else PersistedUnprintableError()
+            )
+            close_failures.append(error)
+            raise error
+
+    def fail(*args: object, **kwargs: object) -> Never:
+        raise primary
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", track_open)
+        patch.setattr(os, "close", close_then_fail)
+        if failure in ("read", "store", "interrupt"):
+            patch.setattr(os, "read", fail)
+        elif failure in ("decode", "decode-store"):
+            patch.setattr(codec, "decode_artifact", fail)
+        if failure == "interrupt":
+            with pytest.raises(BaseExceptionGroup) as interrupted:
+                persisted_reader(artifact, stored_limit=100_000, decoded_limit=100_000)
+            assert interrupted.value.exceptions == (primary, *close_failures)
+        else:
+            with pytest.raises(ArtifactStoreError) as caught:
+                persisted_reader(artifact, stored_limit=100_000, decoded_limit=100_000)
+            if failure in ("success", "close-interrupt"):
+                assert caught.value.reason_code == "close_failed"
+                assert str(caught.value) == "one or more descriptors failed to close"
+                expected = tuple(close_failures)
+            else:
+                assert caught.value.reason_code == (
+                    "identity_mismatch"
+                    if failure == "store"
+                    else "codec_failed"
+                    if failure in ("decode", "decode-store")
+                    else "read_failed"
+                )
+                assert str(caught.value) == (
+                    "stored artifact identity differs"
+                    if failure == "store"
+                    else "artifact decoding failed"
+                    if failure in ("decode", "decode-store")
+                    else "stored artifact read failed"
+                )
+                expected = (primary, *close_failures)
+            cause = caught.value.__cause__
+            assert isinstance(cause, BaseExceptionGroup)
+            assert cause.exceptions == expected
+    assert closed == list(reversed(acquired))
+    assert len(close_failures) == (1 if len(acquired) == 1 else 2)
+    assert store._output_fd not in closed
+    assert stat.S_ISDIR(os.fstat(store._output_fd).st_mode)
+    for descriptor in acquired:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+    assert store.read(artifact, stored_limit=100_000, decoded_limit=100_000) == _PAYLOAD
+
+
+def test_persisted_ordinary_store_failure_is_unchanged_when_closes_succeed(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    persisted_reader: Callable[..., bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, artifact = persisted_store
+    primary = ArtifactStoreError("read_failed", "stored artifact read failed")
+
+    def fail(*args: object, **kwargs: object) -> Never:
+        raise primary
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", fail)
+        with pytest.raises(ArtifactStoreError) as caught:
+            persisted_reader(artifact, stored_limit=100_000, decoded_limit=100_000)
+        assert caught.value is primary
+
+
+def test_persisted_instance_holds_lock_and_parent_through_rename_and_cleanup(
+    persisted_store: tuple[ArtifactStore, StoredArtifact],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, artifact = persisted_store
+    output = Path(artifact.path).parent
+    output.rename(output.with_name("moved"))
+    real_open, real_read, real_close = os.open, os.read, os.close
+    decoder = codec.decode_artifact
+    opened: list[int] = []
+    closed: list[int] = []
+    phases: list[str] = []
+
+    def require_lock(phase: str) -> None:
+        acquired: list[bool] = []
+
+        def try_lock() -> None:
+            held = store._lock.acquire(blocking=False)
+            acquired.append(held)
+            if held:
+                store._lock.release()
+
+        thread = threading.Thread(target=try_lock)
+        thread.start()
+        thread.join(timeout=1)
+        assert not thread.is_alive()
+        assert acquired == [False]
+        phases.append(phase)
+
+    def open_leaf(
+        name: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        require_lock("open")
+        assert name == Path(artifact.path).name
+        assert dir_fd == store._output_fd
+        assert flags & os.O_NONBLOCK and flags & os.O_NOFOLLOW
+        descriptor = real_open(name, flags, mode, dir_fd=dir_fd)
+        opened.append(descriptor)
+        return descriptor
+
+    def read_leaf(descriptor: int, count: int) -> bytes:
+        require_lock("read")
+        assert descriptor == opened[-1]
+        return real_read(descriptor, count)
+
+    def decode(encoded: bytes, *, stored_limit: int, decoded_limit: int) -> bytes:
+        require_lock("decode")
+        return decoder(encoded, stored_limit=stored_limit, decoded_limit=decoded_limit)
+
+    def close_leaf(descriptor: int) -> None:
+        require_lock("close")
+        assert descriptor == opened[-1]
+        closed.append(descriptor)
+        real_close(descriptor)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module, "read_stored_artifact", persisted_forbidden)
+        patch.setattr(store_module, "_open_read_directory", persisted_forbidden)
+        patch.setattr(store_module, "_open_directory", persisted_forbidden)
+        patch.setattr(os, "open", open_leaf)
+        patch.setattr(os, "read", read_leaf)
+        patch.setattr(codec, "decode_artifact", decode)
+        patch.setattr(os, "close", close_leaf)
+        assert (
+            store.read(artifact, stored_limit=100_000, decoded_limit=100_000)
+            == _PAYLOAD
+        )
+    assert len(opened) == 1 and closed == opened
+    assert phases == ["open", "read", "read", "decode", "close"]
+    assert stat.S_ISDIR(os.fstat(store._output_fd).st_mode)

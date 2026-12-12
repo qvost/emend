@@ -425,6 +425,165 @@ def _identity(payload: bytes) -> ByteIdentity:
     return ByteIdentity(len(payload), hashlib.sha256(payload).hexdigest())
 
 
+def _read_path(artifact: StoredArtifact) -> Path:
+    if type(artifact) is not StoredArtifact:
+        raise ArtifactStoreError(
+            "invalid_argument", "artifact identity has an invalid type"
+        )
+    if artifact.encoding != _ENCODING:
+        raise ArtifactStoreError("invalid_argument", "unsupported artifact encoding")
+    return Path(artifact.path)
+
+
+def _read_flags(artifact: StoredArtifact, stored_limit: int, decoded_limit: int) -> int:
+    if artifact.stored.bytes > stored_limit:
+        raise ArtifactStoreError(
+            "invalid_argument", "stored receipt exceeds stored_limit"
+        )
+    if artifact.decoded.bytes > decoded_limit:
+        raise ArtifactStoreError(
+            "invalid_argument", "decoded receipt exceeds decoded_limit"
+        )
+    nonblocking = getattr(os, "O_NONBLOCK", None)
+    if nonblocking is None:
+        raise ArtifactStoreError(
+            "invalid_argument", "nonblocking file opens are unavailable"
+        )
+    return _file_flags(os.O_RDONLY | cast(int, nonblocking))
+
+
+def _open_read_directory(path: Path, descriptors: list[int]) -> int:
+    flags = _directory_flags()
+    descriptors.append(os.open(os.sep, flags))
+    for component in path.parts[1:]:
+        descriptors.append(os.open(component, flags, dir_fd=descriptors[-1]))
+    return descriptors[-1]
+
+
+def _close_read_descriptors(descriptors: list[int]) -> list[BaseException]:
+    failures: list[BaseException] = []
+    for descriptor in reversed(descriptors):
+        try:
+            os.close(descriptor)
+        except BaseException as error:
+            failures.append(error)
+    return failures
+
+
+def _read_encoded(
+    descriptor: int, artifact: StoredArtifact, stored_limit: int
+) -> bytes:
+    info = os.fstat(descriptor)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > stored_limit:
+        raise ArtifactStoreError(
+            "read_failed", "stored artifact is not a bounded regular file"
+        )
+    if info.st_size != artifact.stored.bytes:
+        raise ArtifactStoreError(
+            "identity_mismatch", "stored artifact identity differs"
+        )
+    blocks: list[bytes] = []
+    size = 0
+    while True:
+        block = os.read(descriptor, min(_IO_CHUNK_BYTES, stored_limit + 1 - size))
+        if not block:
+            break
+        blocks.append(block)
+        size += len(block)
+        if size > stored_limit:
+            raise ArtifactStoreError(
+                "read_failed", "stored artifact exceeds stored_limit"
+            )
+        if size > info.st_size:
+            raise ArtifactStoreError(
+                "read_failed", "stored artifact changed during read"
+            )
+    if size != info.st_size or os.fstat(descriptor).st_size != info.st_size:
+        raise ArtifactStoreError("read_failed", "stored artifact changed during read")
+    encoded = b"".join(blocks)
+    if _identity(encoded) != artifact.stored:
+        raise ArtifactStoreError(
+            "identity_mismatch", "stored artifact identity differs"
+        )
+    return encoded
+
+
+def _read_artifact(
+    artifact: StoredArtifact,
+    artifact_path: Path,
+    *,
+    stored_limit: int,
+    decoded_limit: int,
+    flags: int,
+    parent_fd: int | None = None,
+) -> bytes:
+    descriptors: list[int] = []
+    reason_code: _ErrorCode = "read_failed"
+    message = "stored artifact read failed"
+    try:
+        if parent_fd is None:
+            parent_fd = _open_read_directory(artifact_path.parent, descriptors)
+        descriptors.append(os.open(artifact_path.name, flags, dir_fd=parent_fd))
+        encoded = _read_encoded(descriptors[-1], artifact, stored_limit)
+        reason_code = "codec_failed"
+        message = "artifact decoding failed"
+        payload = _artifact_codec.decode_artifact(
+            encoded, stored_limit=stored_limit, decoded_limit=decoded_limit
+        )
+        reason_code = "read_failed"
+        message = "stored artifact read failed"
+        if _identity(payload) != artifact.decoded:
+            raise ArtifactStoreError(
+                "identity_mismatch", "decoded artifact identity differs"
+            )
+    except BaseException as error:
+        failures = _close_read_descriptors(descriptors)
+        store_error = (
+            isinstance(error, ArtifactStoreError) and reason_code != "codec_failed"
+        )
+        if not failures:
+            if store_error or not isinstance(error, Exception):
+                raise
+            raise ArtifactStoreError(reason_code, message) from error
+        cause = BaseExceptionGroup(
+            "ordered artifact read and close failures", [error, *failures]
+        )
+        if not isinstance(error, Exception):
+            raise cause from None
+        if store_error:
+            assert isinstance(error, ArtifactStoreError)
+            reason_code = error.reason_code
+            message = cast(str, error.args[0])
+        raise ArtifactStoreError(reason_code, message) from cause
+    failures = _close_read_descriptors(descriptors)
+    if failures:
+        raise ArtifactStoreError(
+            "close_failed", "one or more descriptors failed to close"
+        ) from BaseExceptionGroup("ordered descriptor close failures", failures)
+    return payload
+
+
+def read_stored_artifact(
+    artifact: StoredArtifact, *, stored_limit: int, decoded_limit: int
+) -> bytes:
+    """Verify persisted encoded bytes using only read-owned descriptors.
+
+    The caller supplies the receipt's trust, allowed root and semantic checks.
+    """
+    stored_limit = _positive_integer(stored_limit, "stored_limit")
+    decoded_limit = _positive_integer(decoded_limit, "decoded_limit")
+    artifact_path = _read_path(artifact)
+    _validate_name(artifact_path.name)
+    flags = _read_flags(artifact, stored_limit, decoded_limit)
+    return _read_artifact(
+        artifact,
+        artifact_path,
+        stored_limit=stored_limit,
+        decoded_limit=decoded_limit,
+        flags=flags,
+    )
+
+
 class ArtifactStore:
     """Publish bounded encoded artifacts inside caller-owned exclusive roots."""
 
@@ -748,77 +907,21 @@ class ArtifactStore:
             self._require_open()
             stored_limit = _positive_integer(stored_limit, "stored_limit")
             decoded_limit = _positive_integer(decoded_limit, "decoded_limit")
-            if type(artifact) is not StoredArtifact:
-                raise ArtifactStoreError(
-                    "invalid_argument", "artifact identity has an invalid type"
-                )
-            if artifact.encoding != _ENCODING:
-                raise ArtifactStoreError(
-                    "invalid_argument", "unsupported artifact encoding"
-                )
-            artifact_path = Path(artifact.path)
+            artifact_path = _read_path(artifact)
             if artifact_path.parent != self._output_path:
                 raise ArtifactStoreError(
                     "invalid_argument", "artifact path is outside this output"
                 )
             _validate_name(artifact_path.name)
-            try:
-                descriptor = os.open(
-                    artifact_path.name,
-                    _file_flags(os.O_RDONLY),
-                    dir_fd=self._output_fd,
-                )
-                try:
-                    info = os.fstat(descriptor)
-                    if not stat.S_ISREG(info.st_mode) or info.st_size > stored_limit:
-                        raise ArtifactStoreError(
-                            "read_failed",
-                            "stored artifact is not a bounded regular file",
-                        )
-                    blocks: list[bytes] = []
-                    size = 0
-                    while True:
-                        block = os.read(
-                            descriptor, min(_IO_CHUNK_BYTES, stored_limit + 1 - size)
-                        )
-                        if not block:
-                            break
-                        blocks.append(block)
-                        size += len(block)
-                        if size > stored_limit:
-                            raise ArtifactStoreError(
-                                "read_failed", "stored artifact exceeds stored_limit"
-                            )
-                    if size != info.st_size:
-                        raise ArtifactStoreError(
-                            "read_failed", "stored artifact changed during read"
-                        )
-                finally:
-                    os.close(descriptor)
-            except ArtifactStoreError:
-                raise
-            except OSError as error:
-                raise ArtifactStoreError(
-                    "read_failed", "stored artifact read failed"
-                ) from error
-            encoded = b"".join(blocks)
-            if _identity(encoded) != artifact.stored:
-                raise ArtifactStoreError(
-                    "identity_mismatch", "stored artifact identity differs"
-                )
-            try:
-                payload = _artifact_codec.decode_artifact(
-                    encoded, stored_limit=stored_limit, decoded_limit=decoded_limit
-                )
-            except Exception as error:
-                raise ArtifactStoreError(
-                    "codec_failed", "artifact decoding failed"
-                ) from error
-            if _identity(payload) != artifact.decoded:
-                raise ArtifactStoreError(
-                    "identity_mismatch", "decoded artifact identity differs"
-                )
-            return payload
+            flags = _read_flags(artifact, stored_limit, decoded_limit)
+            return _read_artifact(
+                artifact,
+                artifact_path,
+                stored_limit=stored_limit,
+                decoded_limit=decoded_limit,
+                flags=flags,
+                parent_fd=self._output_fd,
+            )
 
     def terminal(self, reason: TerminalReason) -> FileIdentity:
         with self._lock:
