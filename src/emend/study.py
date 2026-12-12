@@ -726,13 +726,14 @@ class _Recorder:
                 "budget", "process lifetime host high-water mark exceeds limit"
             )
         if memory is not None:
-            peak = memory.cuda_peak_allocated_bytes
-            if peak is None:
+            allocated = memory.cuda_peak_allocated_bytes
+            reserved = memory.cuda_peak_reserved_bytes
+            if allocated is None or reserved is None:
                 raise _Failure(
                     "incompatible",
                     "device peak hook unavailable; real expansion is blocked",
                 )
-            if peak > self.plan.resources.device_peak_bytes:
+            if max(allocated, reserved) > self.plan.resources.device_peak_bytes:
                 raise _Failure("budget", "absolute device allocator peak exceeds limit")
             if (
                 self.token_offset + memory.attempted_input_tokens

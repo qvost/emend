@@ -1,4 +1,4 @@
-"""Immutable token sources and checked cumulative deletions."""
+"""Sealed token sources, cumulative deletions and serial replay studies."""
 
 from .context import (
     Ask,
@@ -20,6 +20,20 @@ from .context import (
     TokenRecord,
     Workload,
 )
+from .methods import FullReplay
+from .study import (
+    EvaluationPlan,
+    ExecutionPin,
+    ReferenceAnswer,
+    ResourceLimits,
+    RuntimeCost,
+    StudyAdmissionError,
+    StudyArtifactError,
+    StudyPlan,
+    StudyReport,
+    policy_digest,
+    run_study,
+)
 
 __all__ = [
     "Ask",
@@ -27,17 +41,29 @@ __all__ = [
     "DeletionRequest",
     "Digest",
     "Event",
+    "EvaluationPlan",
+    "ExecutionPin",
+    "FullReplay",
     "InvalidDeletionRequestError",
     "InvalidRevisionError",
     "Query",
     "RecordId",
+    "ReferenceAnswer",
+    "ResourceLimits",
     "Revision",
     "RevisionId",
+    "RuntimeCost",
     "SealedSource",
     "SourceId",
     "StaleRevisionError",
+    "StudyAdmissionError",
+    "StudyArtifactError",
+    "StudyPlan",
+    "StudyReport",
     "TokenIds",
     "TokenRecord",
     "TokenizationPin",
     "Workload",
+    "policy_digest",
+    "run_study",
 ]

@@ -586,9 +586,25 @@ def test_report_partial_answer_counters(
     assert cost.input_tokens == 7 and cost.attempted_input_tokens == 8
 
 
+@pytest.mark.parametrize(
+    "peak_field", ["cuda_peak_allocated_bytes", "cuda_peak_reserved_bytes"]
+)
 def test_cost_post_resource_failure_retains_measurements_and_answer(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: SealedSource
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source: SealedSource,
+    peak_field: str,
 ) -> None:
+    original_ledger = Scope.ledger
+
+    def ledger(scope: Scope) -> s._Memory:
+        memory = original_ledger(scope)
+        if scope.after_answer_peak:
+            memory = replace(memory, cuda_peak_allocated_bytes=1000 + scope.peak)
+            return replace(memory, **{peak_field: 999999})
+        return memory
+
+    monkeypatch.setattr(Scope, "ledger", ledger)
     workload = Workload((Ask(source.base, Query("q", (3,), 2)),))
     weights = Weights(source, ({"answer-peak": Fault()},))
     report = run(monkeypatch, tmp_path, source, workload, weights)
@@ -598,7 +614,7 @@ def test_cost_post_resource_failure_retains_measurements_and_answer(
     assert event.answer.tokens == (6, 2)
     assert attempt.error.kind == "budget" and attempt.cost.coverage == "partial"
     assert attempt.cost.input_tokens == 2 and attempt.cost.emitted_tokens == 2
-    assert attempt.cost.memory.cuda_peak_allocated_bytes == 999999
+    assert getattr(attempt.cost.memory, peak_field) == 999999
     assert weights.closed
 
 

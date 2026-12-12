@@ -4,7 +4,7 @@ Editable LLM inference research by Shaligram Labs.
 
 Emend investigates whether a frozen recurrent LLM can revise its memory after interacting context deletions at lower total cost than replaying the retained context.
 
-The exact source module is implemented. It seals original token blocks, derives cumulative deletion revisions, and checks requests before model work. The model backend and replay runner are in progress. Model compatibility, repair quality, and performance remain unverified.
+The exact source module and deterministic replay runner are implemented. They preserve original token blocks, check cumulative deletions, isolate question storage and retain failure and cost evidence. The pinned CUDA backend is undergoing numerical and resource checks. Real study integration, frozen-model task ability, repair quality and performance remain unverified.
 
 ## Research question
 
@@ -37,16 +37,16 @@ The core package requires Python 3.11 or later and has no third-party runtime de
 
 ```sh
 uv sync --locked --python 3.11
-uv run --locked pytest tests/test_context.py
-uv run --locked ruff check src/emend/context.py src/emend/__init__.py tests/test_context.py
-uv run --locked ruff format --check src/emend/context.py src/emend/__init__.py tests/test_context.py
-uv run --locked mypy src/emend/context.py src/emend/__init__.py
+uv run --locked pytest tests/test_context.py tests/test_study.py
+uv run --locked ruff check src/emend tests/test_context.py tests/test_study.py
+uv run --locked ruff format --check src/emend tests/test_context.py tests/test_study.py
+uv run --locked mypy src/emend
 ```
 
-All 64 source tests and the listed static checks pass on Python 3.11.18. The [source tests](tests/test_context.py) include retained token examples, cumulative deletion orders, invalid revisions and a token-boundary counterexample. These checks cover token bookkeeping and packaging.
+All 64 source tests and 47 study tests pass on Python 3.11.18, with Ruff and strict mypy checks. The [source tests](tests/test_context.py) cover retained token examples, cumulative deletion orders, invalid revisions and a token-boundary counterexample. The [study tests](tests/test_study.py) use scalar CPU doubles to check adoption, independent questions, partial outputs, resource failures, cleanup and bounded artifacts. These deterministic checks establish no model quality or timing result.
 
 ## Next milestone
 
-Build a replay-only runner for the pinned Gated DeltaNet checkpoint. Establish model loading, exact retained-token semantics, complete state cloning, and cleanup before attempting learned repair. Then measure the frozen model's task ability and the correction representation's capacity.
+Complete the pinned Gated DeltaNet backend checks and run a bounded replay study with real weights. Then measure the frozen model's task ability on separate calibration and evaluation contexts. Correction capacity and learned repair depend on those gates.
 
 The initial scope is deletion of records from a sealed source. Insertions, replacements, appending after repair, and serving APIs require later work. Approximate state repair does not establish privacy erasure or undo external actions.
