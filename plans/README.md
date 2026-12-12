@@ -12,7 +12,7 @@ The coordinator reviews evidence, integrates separate contributions and pushes v
 | Source | Minimal Python project and exact sealed-source revisions | Focused source tests, reproducible dependency commands | Complete, reviewed and checked in main |
 | Backend | Pinned model loading and complete state ownership | Real short forward pass, state inventory, independent cache copies and continuation checks | Reviewed, integrated and bounded CUDA checks passed |
 | Replay | One complete replay-only study | Answers, accepted revisions, failures, partial costs, skipped events and teardown evidence | Real CUDA smoke passed operational checks; timer and grouped-error cleanup checks pass |
-| Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Pure preparation/scoring reviewed and integrated; orchestration review and source-bound evidence refresh in progress |
+| Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Implementation reviewed and verified; real execution awaits refreshed source-bound evidence |
 | Representation | Oracle correction capacity and usable gradients | Recurrent and convolution corrections, query fidelity and measured resource use | Pending usable task ability |
 | Learned comparison | Factual descriptors and joint, additive and pooled repairs | Matched observations and budgets, tuned replay comparison, complete workload costs | Pending representation and resource evidence |
 | Closeout | Reproducible commands and supported research conclusions | Improvement review, prose review, clean checks and remote milestone commits | Continuous |
@@ -62,7 +62,9 @@ Coordinator v3 reviewed the pure assay worker commit `e663bd2` and integrated it
 
 The independent [v3 review](reviews/assay-v3.md) reproduced a later teardown timer failure replacing an earlier method-close failure. Commit `44e2f19` preserves chronological errors and passes all 62 study tests. The review also reproduced missing partial IDs on interruption. Commit `d3cb1cc` preserves the original interrupt and its emitted IDs, including grouped accounting failure. All 18 backend CPU tests, Ruff and strict model typing passed after that change. Its new backend file hash requires fresh numerical and replay evidence before real assay acceptance. Earlier reports remain retained.
 
-The assay worker is closing the review's shared startup CUDA peak gap. The final orchestration must enforce those peaks before the first scope resets allocator counters, validate prerequisite report contents and recompute integrity during inspection. No real frozen assay has run. Representation and learned-method work remain gated on decoded task ability.
+Coordinator v3 reviewed assay worker commit `cf533ea` and integrated it as `a2b83dd`. The runner loads weights once, retains startup CUDA windows before scope resets, closes each treatment before the next, persists calibration before evaluation and preserves all 928 scheduled event rows. Inspection recomputes integrity and decision arithmetic from retained child evidence. Prerequisite checks enforce the frozen FP32/BF16 bounds, probe and storage coverage, conversion provenance and indexed replay reports. Prerequisite bytes count toward the 64 MiB attempt cap.
+
+The integrated core suite passed all 183 source/study/assay CPU tests in a dedicated disk temporary directory. Ruff lint/format and strict typing of ten core/model/example files passed. The committed reader independently accepted the historical 18-role evidence bundle without importing Torch, tokenizers or the backend. A refreshed bundle must bind the new backend source before real execution. No real frozen assay has run. Representation and learned-method work remain gated on decoded task ability.
 
 ## Findings considered and rejected
 

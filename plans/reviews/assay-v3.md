@@ -6,7 +6,9 @@ The review covered main changes since `9724a2a`, the pure assay milestone `e663b
 
 ## Findings
 
-After this review, coordinator v3 fixed interruption output retention in `d3cb1cc`. The new CPU checks first reproduced missing IDs, then passed for both a direct interruption and an interruption grouped with an accounting failure. All 18 backend CPU tests, Ruff and strict model typing passed. Fresh source-bound numerical and replay evidence remains required. The shared startup device finding remains open until final assay integration and verification.
+After this review, coordinator v3 fixed interruption output retention in `d3cb1cc`. The new CPU checks first reproduced missing IDs, then passed for both a direct interruption and an interruption grouped with an accounting failure. All 18 backend CPU tests, Ruff and strict model typing passed. Fresh source-bound numerical and replay evidence remains required.
+
+Coordinator v3 reviewed and integrated the startup device fix in `a2b83dd`. The parent samples and enforces allocated, reserved and peak bytes after load and attestation, before a child can reset allocator counters. Scalar over-limit tests require one shared close and zero opened scopes. All 183 integrated source/study/assay CPU tests passed, with Ruff and strict typing. This resolves the demonstrated control-flow gap. It does not establish the resource use of a real assay attempt.
 
 ### [Correctness-01] Enforce the shared startup device ceiling
 

@@ -4,7 +4,7 @@ Editable LLM inference research by Shaligram Labs.
 
 Emend investigates whether a frozen recurrent LLM can revise its memory after interacting context deletions at lower total cost than replaying the retained context.
 
-The exact source module and deterministic replay runner are implemented. They preserve original token blocks, check cumulative deletions, isolate question storage and retain failure and cost evidence. The pinned CUDA backend passes bounded compatibility, continuation, storage ownership and real replay integration checks. Frozen-model task ability, repair quality and performance remain unverified.
+The exact source module, deterministic replay runner and frozen assay are implemented. They preserve original token blocks, check cumulative deletions, isolate question storage and retain failure and cost evidence. The pinned CUDA backend passes bounded compatibility, continuation, storage ownership and real replay integration checks. Real frozen-model task ability, repair quality and performance remain unverified.
 
 ## Research question
 
@@ -37,16 +37,16 @@ The core package requires Python 3.11 or later and has no third-party runtime de
 
 ```sh
 uv sync --locked --python 3.11
-uv run --locked pytest tests/test_context.py tests/test_study.py
-uv run --locked ruff check src/emend tests/test_context.py tests/test_study.py
-uv run --locked ruff format --check src/emend tests/test_context.py tests/test_study.py
+uv run --locked pytest tests/test_context.py tests/test_study.py tests/test_assay.py
+uv run --locked ruff check src/emend tests examples
+uv run --locked ruff format --check src/emend tests examples
 uv run --locked mypy src/emend
 ```
 
-All 64 source tests and 49 study tests pass on Python 3.11.18, with Ruff and strict mypy checks. The [source tests](tests/test_context.py) cover retained token examples, cumulative deletion orders, invalid revisions and a token-boundary counterexample. The [study tests](tests/test_study.py) use scalar CPU doubles to check adoption, independent questions, partial outputs, resource failures, cleanup and bounded artifacts. These deterministic checks establish no model quality or timing result.
+All 64 source tests, 62 study tests and 57 assay tests pass on Python 3.11.18, with Ruff and strict mypy checks. The [source tests](tests/test_context.py) cover retained token examples, cumulative deletion orders, invalid revisions and a token-boundary counterexample. The [study tests](tests/test_study.py) use scalar CPU doubles to check adoption, independent questions, partial outputs, resource failures, cleanup and bounded artifacts. The [assay tests](tests/test_assay.py) check one shared model lifetime across 224 scopes, calibration gating, decoded scoring, evidence inspection and failure retention. These deterministic checks establish no model quality or timing result.
 
 ## Next milestone
 
-Close the remaining timer-failure cleanup gap and measure the frozen model's task ability on separate calibration and evaluation contexts. The real replay smoke completed 16 questions with correct ownership and no operational errors, but its token-reference score was 0/16. Correction capacity and learned repair depend on a usable task result. The [execution record](docs/execution.md) gives the model environment, commands and bounded evidence.
+Run the frozen assay on separate calibration and evaluation contexts after refreshing source-bound evidence. The real replay smoke completed 16 questions with correct ownership and no operational errors, but its token-reference score was 0/16. Timer, interruption and cleanup fault checks now pass. Correction capacity and learned repair depend on a usable decoded task result. The [execution record](docs/execution.md) gives the model environment, commands and bounded evidence.
 
 The initial scope is deletion of records from a sealed source. Insertions, replacements, appending after repair, and serving APIs require later work. Approximate state repair does not establish privacy erasure or undo external actions.
