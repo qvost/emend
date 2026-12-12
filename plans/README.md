@@ -217,7 +217,14 @@ complete failure-output bound, whole-assay fit or scientific gate.
 manifest, report and index formats, a standard-library reader and exact local
 reservation from complete formed bytes. It preserves failed runtime shapes and
 excludes model execution, legacy caller changes and scientific admission. Its
-design passed independent review. Implementation has not started.
+design passed independent review. Implementation is assigned to one isolated
+worker. Implementation acceptance remains pending.
+
+[Plan 016](016-preflight-study-projection.md) specifies a read-only projection
+from verified ordinary study files to canonical logical prerequisite objects.
+It retains physical index and payload identities separately. Independent design
+review approved the two-file scope. Implementation has not started. This creates
+no fresh prerequisite evidence and changes no scientific gate.
 
 ## Findings considered and rejected
 
