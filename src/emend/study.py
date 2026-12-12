@@ -19,6 +19,7 @@ from dataclasses import dataclass, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol, TypeVar, cast
 
+from ._replay_origin import ReplayOrigin, token_digest
 from .context import (
     Delete,
     DeletionRequest,
@@ -285,6 +286,10 @@ class _Ledger(Protocol):
 class _StateBackend(Protocol):
     def replay(self, tokens: Sequence[int]) -> _State: ...
     def validate(self, state: _State, *, retained_tokens: int) -> None: ...
+    def bind_origin(
+        self, state: _State, *, tokens: TokenIds, origin: ReplayOrigin
+    ) -> None: ...
+    def validate_origin(self, state: _State, *, expected: ReplayOrigin) -> None: ...
     def fork(self, state: _State) -> _State: ...
     def answer(self, scratch: _State, query: Query) -> TokenIds: ...
     def release(self, state: _State) -> None: ...
@@ -888,14 +893,18 @@ class _TreatmentRuntime:
         plan: StudyPlan,
         weights: _Weights,
         check_boundary: Callable[[], None] | None = None,
+        *,
+        attestation: bytes,
     ) -> None:
         self.source, self.plan, self.weights = source, plan, weights
+        self._attestation = attestation
         self.recorder = _Recorder(plan, weights, check_boundary)
         self._backend: _StateBackend | None = None
         self._method: _BoundReplay | None = None
         self._owned: list[_State] = []
         self._original: _State | None = None
         self._accepted: _State | None = None
+        self._accepted_origin: ReplayOrigin | None = None
         self._revision: Revision | None = None
         self._closed = False
         self._unsafe = False
@@ -928,6 +937,24 @@ class _TreatmentRuntime:
         self._owned.append(state)
         return state
 
+    def _origin(self, revision: Revision, tokens: TokenIds) -> ReplayOrigin:
+        return ReplayOrigin(
+            self.source.id,
+            revision.id,
+            len(tokens),
+            token_digest(tokens),
+            hashlib.sha256(_encode(self.plan.execution)).hexdigest(),
+            hashlib.sha256(self._attestation).hexdigest(),
+        )
+
+    def _validate_origin(self, state: _State, revision: Revision) -> None:
+        assert self._backend is not None
+        tokens = self.source.retained_tokens(revision)
+        expected = self._origin(revision, tokens)
+        self._backend.validate_origin(state, expected=expected)
+        if expected != self._accepted_origin:
+            raise _Failure("incompatible", "accepted replay origin changed")
+
     def setup(self, method: FullReplay) -> None:
         if self._closed or self._backend is not None:
             raise _Failure("closed", "runtime setup may run only once")
@@ -947,20 +974,29 @@ class _TreatmentRuntime:
         if failures:
             raise _StepFailed(failures[0], failures[1:])
 
+        tokens: TokenIds = ()
+        origin: ReplayOrigin | None = None
+
         def replay() -> None:
-            self._original = self._own(
-                backend.replay(self.source.retained_tokens(self.source.base))
-            )
+            nonlocal tokens, origin
+            tokens = self.source.retained_tokens(self.source.base)
+            origin = self._origin(self.source.base, tokens)
+            self._original = self._own(backend.replay(tokens))
 
         self.recorder.run("setup.replay", replay)
         assert self._original is not None
-        self.recorder.run(
-            "setup.validate",
-            lambda: backend.validate(
-                self._original_state(), retained_tokens=self.source.base.retained_tokens
-            ),
-        )
+        assert origin is not None
+        expected = origin
+
+        def validate() -> None:
+            state = self._original_state()
+            backend.validate(state, retained_tokens=self.source.base.retained_tokens)
+            backend.bind_origin(state, tokens=tokens, origin=expected)
+            backend.validate_origin(state, expected=expected)
+
+        self.recorder.run("setup.validate", validate)
         self._accepted = self._original
+        self._accepted_origin = expected
         self._revision = self.source.base
 
     def _original_state(self) -> _State:
@@ -998,6 +1034,9 @@ class _TreatmentRuntime:
                 path, outcome = "unchanged", "unchanged"
             else:
                 path = "replay"
+                self.recorder.run(
+                    "delete.origin", lambda: self._validate_origin(prior, revision)
+                )
                 proposal = self.recorder.run(
                     "delete.proposal", lambda: method.propose(target, base=None)
                 )
@@ -1013,21 +1052,27 @@ class _TreatmentRuntime:
                 tokens = self.recorder.run(
                     "delete.resolve", lambda: self.source.retained_tokens(target)
                 )
+                origin: ReplayOrigin | None = None
 
                 def materialize() -> None:
-                    nonlocal candidate
+                    nonlocal candidate, origin
+                    origin = self._origin(target, tokens)
                     candidate = self._own(backend.replay(tokens))
 
                 self.recorder.run("delete.replay", materialize)
                 assert candidate is not None
                 checked = candidate
-                self.recorder.run(
-                    "delete.validate",
-                    lambda: backend.validate(
-                        checked, retained_tokens=target.retained_tokens
-                    ),
-                )
+                assert origin is not None
+                expected = origin
+
+                def validate() -> None:
+                    backend.validate(checked, retained_tokens=target.retained_tokens)
+                    backend.bind_origin(checked, tokens=tokens, origin=expected)
+                    backend.validate_origin(checked, expected=expected)
+
+                self.recorder.run("delete.validate", validate)
                 self._accepted, self._revision = candidate, target
+                self._accepted_origin = expected
                 adopted = True
                 if prior is not self._original:
                     disposal = self._dispose(prior, "delete.release-superseded")
@@ -1080,6 +1125,9 @@ class _TreatmentRuntime:
 
         try:
             self.recorder.run("ask.admission", admit)
+            self.recorder.run(
+                "ask.origin", lambda: self._validate_origin(accepted, actual)
+            )
 
             def fork() -> None:
                 nonlocal scratch
@@ -1198,6 +1246,7 @@ class _TreatmentRuntime:
 
             attempt("teardown.ledger", check_empty)
         self._original = self._accepted = None
+        self._accepted_origin = None
         self._owned.clear()
         self.close_errors = tuple(errors)
         return self.close_errors
@@ -1272,8 +1321,12 @@ def _run_treatment(
     weights: _Weights,
     token_offset: int = 0,
     check_boundary: Callable[[], None] | None = None,
+    *,
+    attestation: bytes,
 ) -> tuple[_TreatmentResult, bool]:
-    runtime = _TreatmentRuntime(source, plan, weights, check_boundary)
+    runtime = _TreatmentRuntime(
+        source, plan, weights, check_boundary, attestation=attestation
+    )
     runtime.recorder.token_offset = token_offset
     events: list[_EventResult] = []
     primary: _Error | None = None
@@ -1703,6 +1756,7 @@ def _execute_study(
     startup = _Recorder(plan)
     weights = borrowed
     provenance: bytes | None = None
+    execution_attestation: bytes | None = None
     primary: _Error | None = None
     cleanup: tuple[_Error, ...] = ()
     results: list[_TreatmentResult] = []
@@ -1711,6 +1765,7 @@ def _execute_study(
     try:
         if borrowed is not None:
             assert attestation is not None
+            execution_attestation = attestation
             provenance = _encode(
                 {
                     "parent_execution_evidence_sha256": hashlib.sha256(
@@ -1728,9 +1783,10 @@ def _execute_study(
 
             startup.run("startup.load", load)
             assert weights is not None
-            provenance = startup.run(
+            execution_attestation = startup.run(
                 "startup.attest", lambda: _attest(weights, plan.execution)
             )
+            provenance = execution_attestation
     except _StepFailed as failed:
         primary, cleanup = failed.error, failed.cleanup_errors
         blocked = "blocked by shared-weight startup failure"
@@ -1746,6 +1802,7 @@ def _execute_study(
                 results.append(_skipped_treatment(identity, workload, blocked))
                 continue
             assert weights is not None
+            assert execution_attestation is not None
             result, unsafe = _run_treatment(
                 identity,
                 method,
@@ -1755,6 +1812,7 @@ def _execute_study(
                 weights,
                 attempted_total,
                 check_boundary,
+                attestation=execution_attestation,
             )
             results.append(result)
             if result.teardown_cost.memory is not None:

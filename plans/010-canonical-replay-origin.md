@@ -149,6 +149,8 @@ installation, commit or push belongs to the executor.
 - `tests/test_replay_origin.py`
 - `tests/test_backend.py`
 - `tests/test_study.py`
+- `tests/test_assay.py` scalar backend double and focused origin controls,
+  added after coordinator review reproduced a missing protocol implementation
 
 **Out of scope**
 
@@ -239,21 +241,21 @@ Run the listed mypy, Ruff and format commands. Inspect the complete diff and
 confirm no model, CUDA, artifact, assay or configuration path changed.
 
 **Verify**: all commands exit 0 and `git diff --check` exits 0. Confirm the
-six in-scope source/test paths are the only implementation changes. The
+seven in-scope source/test paths are the only implementation changes. The
 coordinator-owned plan and any README status entry are permitted documentation
 changes under `plans/`.
 
 ## Done criteria
 
-- [ ] Canonical replay provenance is immutable, typed and source-bound.
-- [ ] Failed or unvalidated replay never produces a usable stamp.
-- [ ] Foreign, stale, mutated and scratch states are rejected before work.
-- [ ] Focused tests cover valid and adversarial paths and pass.
-- [ ] Mypy, Ruff, format and diff checks pass.
-- [ ] No assay policy, scientific gate, CUDA copy path, artifact publication or
+- [x] Canonical replay provenance is immutable, typed and source-bound.
+- [x] Failed or unvalidated replay never produces a usable stamp.
+- [x] Foreign, stale, mutated and scratch states are rejected before work.
+- [x] Focused tests cover valid and adversarial paths and pass.
+- [x] Mypy, Ruff, format and diff checks pass.
+- [x] No assay policy, scientific gate, CUDA copy path, artifact publication or
   model release changed.
-- [ ] No files outside Scope are modified.
-- [ ] `plans/README.md` status is updated by the coordinator after review.
+- [x] No files outside Scope are modified.
+- [x] `plans/README.md` status is updated by the coordinator after review.
 
 ## STOP conditions
 
@@ -289,3 +291,45 @@ from `_attest` and scopes the focused test selection. These changes keep the
 unit within its existing backend and study source/test scope. A second review
 confirmed the design is actionable; the coordinator clarified the two remaining
 wording points about the plan's explicit value shape and token-digest recheck.
+
+## Implementation review and verification
+
+Coordinator v13 reviewed the six-file worker delivery and reproduced its 104
+focused origin tests, with 158 cases deselected. Strict mypy on those six files,
+Ruff, formatting, AST parsing and whitespace checks passed. Test collection uses
+the plan's CPU-only Triton registration guard. It imports the real FLA modules,
+rejects driver operations and asserts that CUDA remains uninitialized.
+
+Independent review then reproduced a caller defect in the existing assay test
+double. `ScalarScope` lacked the new origin methods, so the existing 224-scope
+test failed during `setup.validate`. The coordinator expanded scope only to
+`tests/test_assay.py`. The corrected double checks replay identity and binding,
+leaves scratch unstamped and clears provenance on mutation and cleanup. Its
+preparation subclass records the final replay tokens after preparation. No
+production assay code, counters, scoring or thresholds changed.
+
+The coordinator inspected that correction and reran these focused cases:
+
+```sh
+PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+/home/qvost/Projects/emend/.cache/core-env/bin/python -m pytest -p no:cacheprovider \
+tests/test_assay.py::test_lifetime_all_224_scopes_and_persisted_gate \
+tests/test_assay.py::test_canonical_origin_assay_guard_rejects_drift_before_fork_and_cleans \
+tests/test_assay.py::test_failure_closes_once_and_keeps_all_rows \
+tests/test_assay.py::test_failure_publication_preserves_primary_and_cleanup \
+tests/test_assay.py::test_partial_preparation_failure_is_inspectable_and_charged \
+tests/test_assay.py::test_inspection_rejects_preparation_reclassified_as_logical_inputs -q
+```
+
+All 14 selected assay cases passed, including the 224-scope case and three drift
+rejection cases. All 106 study tests also passed in the core environment.
+Ruff, formatting, AST parsing and whitespace checks passed for the assay test
+correction. Whole-file assay typing was not run. Pytest emitted the known
+`cache_dir` configuration warning because the cache plugin was disabled.
+
+SHA-256 checks confirmed that all seven integrated implementation files equal
+the reviewed candidate. An AST comparison confirmed that study changes are
+limited to `_StateBackend`, `_TreatmentRuntime`, `_run_treatment` and
+`_execute_study`. Result schemas, scoring, admission, attestation and publication
+helpers are unchanged. This milestone establishes replay provenance controls.
+It establishes no CUDA snapshot result, scientific gate or model release.

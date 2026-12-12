@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
-from collections.abc import Iterator
+import os
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal, Never
@@ -13,26 +15,70 @@ from typing import TYPE_CHECKING, Literal, Never
 import pytest
 
 pytest.importorskip("torch")
-pytest.importorskip("fla")
+pytest.importorskip("triton")
 
 import torch
-from fla.models.cache_utils import Cache
+from triton.runtime import driver  # type: ignore[import-untyped]
 
-from emend.backend import (
+
+class _NoGpuDriver:
+    """Allow import registration and deny every GPU execution request."""
+
+    benchmark_calls = 0
+
+    def get_benchmarker(self) -> Callable[..., Never]:
+        def denied(*args: object, **kwargs: object) -> Never:
+            self.benchmark_calls += 1
+            raise RuntimeError("GPU benchmarking is forbidden in CPU origin tests")
+
+        return denied
+
+    def __getattr__(self, name: str) -> Never:
+        raise RuntimeError(f"GPU driver access is forbidden: {name}")
+
+
+_denied_driver: _NoGpuDriver | None = None
+if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
+    _denied_driver = _NoGpuDriver()
+    driver.active = _denied_driver
+
+pytest.importorskip("fla")
+
+from fla.models.cache_utils import Cache  # noqa: E402
+
+from emend._replay_origin import ReplayOrigin, token_digest  # noqa: E402
+from emend.backend import (  # noqa: E402
     STATE_BYTES,
     CompatibilityError,
     FrozenModel,
     StateBackend,
     StateOwnershipError,
+    _Allocation,
     _TokenGraph,
     convert_checkpoint,
     source_schema,
     split_packed_mlp,
 )
-from emend.context import Query
+from emend.context import Query, RevisionId, SourceId  # noqa: E402
 
 if TYPE_CHECKING:
     from torch import Tensor
+
+
+@pytest.fixture(autouse=True)
+def cpu_origin_only(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    if _denied_driver is None:
+        yield
+        return
+
+    def forbid_cuda() -> Never:
+        pytest.fail("CPU origin verification must not initialize CUDA")
+
+    monkeypatch.setattr(torch.cuda, "_lazy_init", forbid_cuda)
+    assert not torch.cuda.is_initialized()  # type: ignore[no-untyped-call]
+    yield
+    assert not torch.cuda.is_initialized()  # type: ignore[no-untyped-call]
+    assert _denied_driver.benchmark_calls == 0
 
 
 class _HostStream:
@@ -262,6 +308,236 @@ def test_two_question_branches_leave_parent_and_all_fields_independent() -> None
     assert scope.ledger().input_tokens == 6
     assert weights.frozen_eval
     weights.close()
+    weights.close()
+
+
+def _replay_origin(tokens: tuple[int, ...]) -> ReplayOrigin:
+    return ReplayOrigin(
+        SourceId("a" * 64),
+        RevisionId("b" * 64),
+        len(tokens),
+        token_digest(tokens),
+        "c" * 64,
+        "d" * 64,
+    )
+
+
+def test_canonical_origin_valid_replay_binds_once_and_rejects_foreign_scope() -> None:
+    weights = StorageWeights()
+    scope, other = weights.scope(), weights.scope()
+    tokens = (1, 5)
+    origin = _replay_origin(tokens)
+    state = scope.replay(tokens)
+    with pytest.raises(CompatibilityError):
+        scope.validate_origin(state, expected=origin)
+    scope.validate(state, retained_tokens=2)
+    scope.bind_origin(state, tokens=tokens, origin=origin)
+    scope.validate_origin(state, expected=origin)
+    with pytest.raises(CompatibilityError):
+        scope.bind_origin(state, tokens=tokens, origin=origin)
+    scope.validate_origin(state, expected=origin)
+    with pytest.raises(StateOwnershipError):
+        other.validate_origin(state, expected=origin)
+    with pytest.raises(StateOwnershipError):
+        other.bind_origin(state, tokens=tokens, origin=origin)
+    scope.close()
+    other.close()
+    weights.close()
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "source_id",
+        "revision_id",
+        "tokens_sha256",
+        "execution_pin_sha256",
+        "attestation_sha256",
+        "cursor",
+    ],
+)
+def test_canonical_origin_rejects_changed_expected_origin(field: str) -> None:
+    weights = StorageWeights()
+    scope = weights.scope()
+    tokens = (1, 5)
+    origin = _replay_origin(tokens)
+    state = scope.replay(tokens)
+    scope.bind_origin(state, tokens=tokens, origin=origin)
+    changed = {
+        "source_id": replace(origin, source_id=SourceId("f" * 64)),
+        "revision_id": replace(origin, revision_id=RevisionId("f" * 64)),
+        "tokens_sha256": replace(origin, tokens_sha256="f" * 64),
+        "execution_pin_sha256": replace(origin, execution_pin_sha256="f" * 64),
+        "attestation_sha256": replace(origin, attestation_sha256="f" * 64),
+        "cursor": replace(origin, cursor=3),
+    }[field]
+    with pytest.raises(CompatibilityError):
+        scope.validate_origin(state, expected=changed)
+    scope.validate_origin(state, expected=origin)
+    scope.close()
+    weights.close()
+
+
+@pytest.mark.parametrize("mismatch", ["tokens", "replayed", "cursor"])
+def test_canonical_origin_binding_checks_actual_replay_and_consumes_attempt(
+    mismatch: str,
+) -> None:
+    weights = StorageWeights()
+    scope = weights.scope()
+    tokens = (1, 5)
+    state = scope.replay(tokens)
+    origin = _replay_origin(tokens)
+    supplied = (1, 6) if mismatch != "cursor" else tokens
+    claimed = (
+        _replay_origin(supplied)
+        if mismatch == "replayed"
+        else replace(origin, cursor=3)
+        if mismatch == "cursor"
+        else origin
+    )
+    with pytest.raises(CompatibilityError):
+        scope.bind_origin(state, tokens=supplied, origin=claimed)
+    assert scope._get(state).origin is None
+    with pytest.raises(CompatibilityError):
+        scope.bind_origin(state, tokens=tokens, origin=origin)
+    scope.close()
+    weights.close()
+
+
+@pytest.mark.parametrize("failure", ["replay", "validation", "stamped-validation"])
+def test_canonical_origin_failed_replay_or_validation_cannot_bind(failure: str) -> None:
+    weights = StorageWeights()
+    scope = weights.scope()
+    tokens = (1, 5)
+    if failure == "replay":
+        weights.fail_at_layer = 5
+        with pytest.raises(RuntimeError):
+            scope.replay(tokens)
+        assert not scope._live
+    else:
+        state = scope.replay(tokens)
+        if failure == "stamped-validation":
+            scope.bind_origin(state, tokens=tokens, origin=_replay_origin(tokens))
+        with pytest.raises(CompatibilityError):
+            scope.validate(state, retained_tokens=3)
+        scope.validate(state, retained_tokens=2)
+        with pytest.raises(CompatibilityError):
+            scope.bind_origin(state, tokens=tokens, origin=_replay_origin(tokens))
+        assert scope._get(state).origin is None
+    scope.close()
+    weights.close()
+
+
+def test_canonical_origin_unvalidated_allocation_has_no_binding_opportunity() -> None:
+    weights = StorageWeights()
+    scope = weights.scope()
+    allocation = scope._register(2)
+    with pytest.raises(CompatibilityError):
+        scope.bind_origin(
+            allocation.handle, tokens=(1, 5), origin=_replay_origin((1, 5))
+        )
+    assert allocation.origin is None
+    scope.close()
+    weights.close()
+
+
+def test_canonical_origin_fork_and_consume_are_unstamped_and_preserve_parent() -> None:
+    weights = StorageWeights()
+    scope = weights.scope()
+    tokens = (1, 5)
+    state = scope.replay(tokens)
+    origin = _replay_origin(tokens)
+    scope.bind_origin(state, tokens=tokens, origin=origin)
+    before = scope.fingerprint(state)
+    scratch = scope.fork(state)
+    consumed = scope.consume(state, (6,))
+    for child, ids in ((scratch, tokens), (consumed, (*tokens, 6))):
+        scope.validate(child, retained_tokens=len(ids))
+        assert scope._get(child).origin is None
+        with pytest.raises(CompatibilityError):
+            scope.validate_origin(child, expected=_replay_origin(ids))
+        with pytest.raises(CompatibilityError):
+            scope.bind_origin(child, tokens=ids, origin=_replay_origin(ids))
+    assert scope.answer(scratch, Query("scratch", (6,), 2)) == (7, 7)
+    weights.fail_at_layer = 5
+    with pytest.raises(RuntimeError):
+        scope.consume(state, (7,))
+    scope.validate_origin(state, expected=origin)
+    assert scope.fingerprint(state) == before
+    scope.close()
+    weights.close()
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_canonical_origin_in_place_mutation_clears_before_forward(
+    monkeypatch: pytest.MonkeyPatch, failed: bool
+) -> None:
+    weights = StorageWeights()
+    scope = weights.scope()
+    tokens = (1, 5)
+    state = scope.replay(tokens)
+    origin = _replay_origin(tokens)
+    scope.bind_origin(state, tokens=tokens, origin=origin)
+    allocation = scope._get(state)
+    forward = weights._forward
+
+    def inspect(cache: Cache, ids: tuple[int, ...]) -> Tensor:
+        assert allocation.origin is None
+        assert allocation.replay_tokens_sha256 is None
+        if failed:
+            raise RuntimeError("Injected mutation failure")
+        return forward(cache, ids)
+
+    monkeypatch.setattr(weights, "_forward", inspect)
+    if failed:
+        with pytest.raises(RuntimeError):
+            scope._advance_scratch(allocation, (6,))
+    else:
+        scope._advance_scratch(allocation, (6,))
+    with pytest.raises(CompatibilityError):
+        scope.validate_origin(state, expected=origin)
+    with pytest.raises(CompatibilityError):
+        scope.bind_origin(state, tokens=tokens, origin=origin)
+    scope.close()
+    weights.close()
+
+
+@pytest.mark.parametrize("operation", ["release", "close", "failed-release", "cleanup"])
+def test_canonical_origin_cleanup_clears_stamp_even_when_disposal_fails(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    weights = StorageWeights()
+    scope = weights.scope()
+    tokens = (1, 5)
+    state = scope.replay(tokens)
+    origin = _replay_origin(tokens)
+    scope.bind_origin(state, tokens=tokens, origin=origin)
+    allocation = scope._get(state)
+    dispose = scope._dispose
+
+    def fail_dispose(owned: _Allocation) -> Never:
+        assert owned.origin is None and owned.replay_tokens_sha256 is None
+        raise RuntimeError("Injected origin disposal failure")
+
+    if operation in ("failed-release", "cleanup"):
+        monkeypatch.setattr(scope, "_dispose", fail_dispose)
+        if operation == "cleanup":
+            with pytest.raises(BaseExceptionGroup):
+                scope._cleanup_failed(allocation, RuntimeError("Primary"))
+        else:
+            with pytest.raises(RuntimeError):
+                scope.release(state)
+        with pytest.raises(CompatibilityError):
+            scope.validate_origin(state, expected=origin)
+        monkeypatch.setattr(scope, "_dispose", dispose)
+    elif operation == "close":
+        scope.close()
+    else:
+        scope.release(state)
+    assert allocation.origin is None and allocation.replay_tokens_sha256 is None
+    scope.close()
+    with pytest.raises(StateOwnershipError):
+        scope.validate_origin(state, expected=origin)
     weights.close()
 
 

@@ -19,6 +19,9 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import torch
 from torch import Tensor
 
+from ._replay_origin import ReplayOrigin, token_digest
+from .context import TokenIds
+
 if TYPE_CHECKING:
     from fla.models.cache_utils import Cache
 
@@ -414,6 +417,12 @@ class _Allocation:
     partial: list[Tensor] = field(default_factory=list)
     logits: Tensor | None = None
     scratch: bool = False
+    origin: ReplayOrigin | None = None
+    replay_tokens_sha256: str | None = None
+
+    def clear_origin(self) -> None:
+        self.origin = None
+        self.replay_tokens_sha256 = None
 
 
 @dataclass(frozen=True)
@@ -768,6 +777,7 @@ class _TokenGraph:
         assert self.logits is not None and allocation.cache is not None
         self.scope._validate_cache(self.cache, self.cursor, check_finite=False)
         self.scope._check_workspace_storage(self)
+        allocation.clear_origin()
         # Register the durable readout before any state transfer can fail.
         allocation.logits = self.logits.detach().clone()
         self.scope._record_peak()
@@ -984,6 +994,8 @@ class StateBackend:
             allocation.logits = self._run_tokens(allocation, tokens)
             self._record_peak()
             self.validate(allocation.handle, retained_tokens=cursor)
+            if parent is None:
+                allocation.replay_tokens_sha256 = token_digest(tokens)
             return allocation.handle
         except BaseException as error:
             self._cleanup_failed(allocation, error)
@@ -1032,12 +1044,45 @@ class StateBackend:
 
     def validate(self, state: StateHandle, *, retained_tokens: int) -> None:
         allocation = self._get(state)
-        cache = allocation.cache
-        if state.cursor != retained_tokens or retained_tokens <= 0 or cache is None:
-            raise CompatibilityError("State cursor differs from retained IDs")
-        self._validate_cache(cache, retained_tokens)
-        if self._graph is not None:
-            self._check_workspace_storage(self._graph)
+        try:
+            cache = allocation.cache
+            if state.cursor != retained_tokens or retained_tokens <= 0 or cache is None:
+                raise CompatibilityError("State cursor differs from retained IDs")
+            self._validate_cache(cache, retained_tokens)
+            if self._graph is not None:
+                self._check_workspace_storage(self._graph)
+        except BaseException:
+            allocation.clear_origin()
+            raise
+
+    def bind_origin(
+        self, state: StateHandle, *, tokens: TokenIds, origin: ReplayOrigin
+    ) -> None:
+        """Consume a fresh replay's binding opportunity after structural validation."""
+        allocation = self._get(state)
+        replay_digest = allocation.replay_tokens_sha256
+        allocation.replay_tokens_sha256 = None
+        if allocation.scratch or allocation.origin is not None or replay_digest is None:
+            raise CompatibilityError("Only a fresh validated replay may bind an origin")
+        if (
+            type(origin) is not ReplayOrigin
+            or state.cursor != origin.cursor
+            or len(tokens) != origin.cursor
+            or token_digest(tokens) != origin.tokens_sha256
+            or replay_digest != origin.tokens_sha256
+        ):
+            raise CompatibilityError("Replay origin differs from the replayed tokens")
+        allocation.origin = origin
+
+    def validate_origin(self, state: StateHandle, *, expected: ReplayOrigin) -> None:
+        allocation = self._get(state)
+        if (
+            type(expected) is not ReplayOrigin
+            or allocation.scratch
+            or allocation.origin != expected
+            or state.cursor != expected.cursor
+        ):
+            raise CompatibilityError("State does not have the expected replay origin")
 
     def _validate_cache(
         self, cache: Cache | None, retained_tokens: int, *, check_finite: bool = True
@@ -1284,6 +1329,7 @@ class StateBackend:
             raise ValueError("Expected nonempty in-vocabulary integer token IDs")
         if allocation.handle.cursor + len(query.tokens) > 2048:
             raise ValueError("Execution is bounded to 2048 consumed tokens")
+        allocation.clear_origin()
         with self._lease(allocation, query.tokens[0]) as workspace:
             for token in query.tokens:
                 workspace.step(token)
@@ -1319,6 +1365,7 @@ class StateBackend:
         self.validate(allocation.handle, retained_tokens=cursor)
 
     def _run_tokens(self, allocation: _Allocation, tokens: tuple[int, ...]) -> Tensor:
+        allocation.clear_origin()
         cache = allocation.cache
         assert cache is not None
         if not self.token_step:
@@ -1388,6 +1435,7 @@ class StateBackend:
         return result
 
     def _cleanup_failed(self, allocation: _Allocation, primary: BaseException) -> None:
+        allocation.clear_origin()
         try:
             self.release(allocation.handle)
         except BaseException as cleanup:
@@ -1403,11 +1451,13 @@ class StateBackend:
         if self._leased:
             raise StateOwnershipError("Cannot release state during a token graph lease")
         allocation = self._get(state, for_release=True)
+        allocation.clear_origin()
         self._dispose(allocation)
         del self._live[state._serial]
         self._released.add(state._serial)
 
     def _dispose(self, allocation: _Allocation) -> None:
+        allocation.clear_origin()
         allocation.cache = None
         allocation.partial.clear()
         allocation.logits = None

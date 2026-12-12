@@ -14,7 +14,7 @@ The coordinator reviews evidence, integrates separate contributions and pushes v
 | Replay | One complete replay-only study | Answers, accepted revisions, failures, partial costs, skipped events and teardown evidence | Real CUDA smoke passed operational checks; timer and grouped-error cleanup checks pass |
 | Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Original attempt reached the resource deadline; partial evidence retained, task quality unresolved |
 | Execution recovery | Exact token execution under the unchanged assay limits | Eager/graph equality, private workspace ownership, complete costs and refreshed source evidence | [Long parity remains failed and the queue probe supplies no resource case](../docs/execution-recovery.md); complete CUDA gates and assay fit remain unresolved |
-| Exact snapshots | Reuse canonical revisions with independent scope storage | Causal demand, complete ownership and physical costs, independent recomputation and unchanged scientific gates | [Plan 006](006-exact-snapshot-reuse.md) scalar construction accepted; [Plan 008](008-cpu-snapshot-tensors.md) CPU copier passed review and 50 focused tests; [Plan 010](010-canonical-replay-origin.md) now specifies source-bound replay stamps; runtime integration and scientific gates remain pending |
+| Exact snapshots | Reuse canonical revisions with independent scope storage | Causal demand, complete ownership and physical costs, independent recomputation and unchanged scientific gates | [Plan 006](006-exact-snapshot-reuse.md) scalar construction accepted; [Plan 008](008-cpu-snapshot-tensors.md) CPU copier passed review and 50 focused tests; [Plan 010](010-canonical-replay-origin.md) replay provenance passed review and focused checks; snapshot runtime integration and scientific gates remain pending |
 | Artifact encoding and storage | Preserve exact artifact bytes within explicit stored and decoded limits | Bounded decoding, integrity rejection, complete bounded inventory, no-overwrite publication and retained failure evidence | [Plan 007](007-bounded-artifact-codec.md) codec and [Plan 009](009-bounded-artifact-store.md) private store passed independent review and focused checks; caller integration remains pending |
 | Representation | Oracle correction capacity and usable gradients | Recurrent and convolution corrections, query fidelity and measured resource use | Pending usable task ability and a reviewed resource decision |
 | Learned comparison | Factual descriptors and joint, additive and pooled repairs | Matched observations and budgets, tuned replay comparison, complete workload costs | Pending representation and resource evidence |
@@ -146,6 +146,17 @@ Ruff, formatting, strict mypy and whitespace checks. The store is not
 integrated into study or assay callers and proves no full runtime
 failure-retention cap or scientific admission. All scientific gates remain
 unresolved.
+
+Plan 010 binds replayed state to the canonical source revision, exact retained
+tokens, complete execution pin and raw execution attestation. The runtime checks
+that origin before deletion proposal and answer fork. Independent review found
+and corrected a missing assay test double implementation. Coordinator checks
+passed 104 focused origin cases, all 106 study cases and 14 focused assay cases,
+including the existing 224-scope run. Strict typing of the six original source
+and test files, lint, formatting, AST and whitespace checks passed. The assay
+test correction passed lint and formatting. Canonical provenance is a checked
+identity, and snapshot reuse, CUDA behavior and scientific eligibility still
+require their separate evidence.
 
 ## Findings considered and rejected
 

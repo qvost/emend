@@ -18,6 +18,7 @@ import pytest
 
 from emend import assay as a
 from emend import study as s
+from emend._replay_origin import ReplayOrigin, token_digest
 from emend.context import (
     Ask,
     Delete,
@@ -374,6 +375,15 @@ class ScalarState:
     cursor: int
     mutable: list[int]
     released: bool = False
+    scratch: bool = False
+    origin: ReplayOrigin | None = None
+    replay_tokens_sha256: str | None = None
+    validated: bool = False
+
+    def clear_origin(self) -> None:
+        self.origin = None
+        self.replay_tokens_sha256 = None
+        self.validated = False
 
 
 class ScalarFault(Exception):
@@ -399,21 +409,84 @@ class ScalarScope:
     def replay(self, tokens: Sequence[int]) -> ScalarState:
         self.attempted += len(tokens)
         self.inputs += len(tokens)
-        return self.allocate(tuple(tokens))
+        state = self.allocate(tuple(tokens))
+        state.replay_tokens_sha256 = token_digest(state.tokens)
+        return state
 
-    def validate(self, state: ScalarState, *, retained_tokens: int) -> None:
-        assert (
-            state.scope is self
-            and not state.released
-            and state.cursor == retained_tokens
-        )
+    def check(self, state: s._State) -> ScalarState:
+        if (
+            not isinstance(state, ScalarState)
+            or state.scope is not self
+            or state.released
+            or self.closed
+            or not any(state is owned for owned in self.states)
+        ):
+            raise ScalarFault("ownership")
+        return state
 
-    def fork(self, state: ScalarState) -> ScalarState:
+    def validate(self, state: s._State, *, retained_tokens: int) -> None:
+        state = self.check(state)
+        state.validated = False
+        try:
+            if (
+                type(retained_tokens) is not int
+                or retained_tokens <= 0
+                or type(state.cursor) is not int
+                or state.cursor != retained_tokens
+                or len(state.tokens) != retained_tokens
+            ):
+                raise ScalarFault("incompatible")
+        except BaseException:
+            state.clear_origin()
+            raise
+        state.validated = True
+
+    def bind_origin(
+        self, state: s._State, *, tokens: tuple[int, ...], origin: ReplayOrigin
+    ) -> None:
+        state = self.check(state)
+        replay_digest = state.replay_tokens_sha256
+        state.replay_tokens_sha256 = None
+        if (
+            replay_digest is None
+            or not state.validated
+            or state.scratch
+            or state.origin is not None
+            or type(origin) is not ReplayOrigin
+            or tokens != state.tokens
+            or len(tokens) != state.cursor
+            or type(state.cursor) is not int
+            or state.cursor != origin.cursor
+            or token_digest(tokens) != origin.tokens_sha256
+            or replay_digest != origin.tokens_sha256
+        ):
+            raise ScalarFault("incompatible")
+        state.origin = origin
+
+    def validate_origin(self, state: s._State, *, expected: ReplayOrigin) -> None:
+        state = self.check(state)
+        if (
+            type(expected) is not ReplayOrigin
+            or state.scratch
+            or state.origin != expected
+            or type(state.cursor) is not int
+            or state.cursor != expected.cursor
+            or token_digest(state.tokens) != expected.tokens_sha256
+        ):
+            raise ScalarFault("incompatible")
+
+    def fork(self, state: s._State) -> ScalarState:
+        state = self.check(state)
         assert state.mutable == [0]
-        return self.allocate(state.tokens)
+        branch = self.allocate(state.tokens)
+        branch.scratch = True
+        return branch
 
-    def answer(self, state: ScalarState, query: Query) -> tuple[int, ...]:
-        assert state.scope is self and not state.released
+    def answer(self, scratch: s._State, query: Query) -> tuple[int, ...]:
+        state = self.check(scratch)
+        if not state.scratch:
+            raise ScalarFault("ownership")
+        state.clear_origin()
         state.mutable[0] += 1
         self.inputs += len(query.tokens)
         self.attempted += len(query.tokens)
@@ -437,8 +510,10 @@ class ScalarScope:
         self.answer_returned = True
         return output
 
-    def release(self, state: ScalarState) -> None:
-        assert state.scope is self
+    def release(self, state: s._State) -> None:
+        if not isinstance(state, ScalarState) or state.scope is not self:
+            raise ScalarFault("ownership")
+        state.clear_origin()
         state.released = True
 
     def close(self) -> None:
@@ -591,6 +666,50 @@ def test_lifetime_all_224_scopes_and_persisted_gate(
         rehash_index(report.artifacts)
         with pytest.raises(a.AssayAdmissionError, match="status"):
             a.inspect_report(report.artifacts)
+
+
+@pytest.mark.parametrize("change", ["unstamped", "tokens", "cursor"])
+def test_canonical_origin_assay_guard_rejects_drift_before_fork_and_cleans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    original = ScalarScope.bind_origin
+    forks: list[ScalarState] = []
+
+    def bind(
+        scope: ScalarScope,
+        state: s._State,
+        *,
+        tokens: tuple[int, ...],
+        origin: ReplayOrigin,
+    ) -> None:
+        original(scope, state, tokens=tokens, origin=origin)
+        owned = scope.check(state)
+        if change == "unstamped":
+            owned.origin = None
+        elif change == "tokens":
+            owned.tokens = (*tokens[:-1], tokens[-1] + 1)
+        else:
+            owned.cursor += 1
+
+    def fork(scope: ScalarScope, state: s._State) -> ScalarState:
+        forks.append(scope.check(state))
+        raise AssertionError("Origin drift must fail before a question fork")
+
+    monkeypatch.setattr(ScalarScope, "bind_origin", bind)
+    monkeypatch.setattr(ScalarScope, "fork", fork)
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert report.status == "failed" and not forks
+    assert report.primary_error is not None
+    assert report.primary_error.stage == "setup.validate"
+    assert report.primary_error.kind == "incompatible"
+    assert weights.closes == 1
+    assert all(scope.closed for scope in weights.scopes)
+    assert all(
+        state.released and state.origin is None
+        for scope in weights.scopes
+        for state in scope.states
+    )
 
 
 def test_calibration_negative_keeps_evaluation_unopened_and_simplification(
@@ -985,6 +1104,7 @@ def preparation_scope(
             if self.preparation_events:
                 return super().replay(tokens)
             state = super().replay(tokens[:1])
+            state.clear_origin()
             for stage in (
                 "warmup-1",
                 "warmup-2",
@@ -1013,6 +1133,7 @@ def preparation_scope(
             self.attempted += len(tokens) - 1
             state.tokens = tuple(tokens)
             state.cursor = len(tokens)
+            state.replay_tokens_sha256 = token_digest(state.tokens)
             return state
 
         def ledger(self) -> s._Memory:

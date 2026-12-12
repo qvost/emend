@@ -5,8 +5,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -24,7 +26,9 @@ from emend import (
     Workload,
 )
 from emend import study as s
-from emend.methods import FullReplay, _BoundReplay
+from emend._replay_origin import ReplayOrigin, token_digest
+from emend.context import Revision, RevisionId, SourceId
+from emend.methods import FullReplay, _BoundReplay, _ReplayProposal
 
 _EMPTY_WORKLOAD = Workload(())
 
@@ -46,6 +50,9 @@ class State:
     cursor: int
     layers: list[dict[str, list[int]]]
     released: bool = False
+    origin: ReplayOrigin | None = None
+    origin_bindable: bool = False
+    validated: bool = False
 
 
 class Scope:
@@ -90,27 +97,72 @@ class Scope:
             self.exact = False
             raise
         self.inputs += len(tokens)
+        state.origin_bindable = True
         return state
 
-    def check(self, state: State) -> None:
-        if state.scope is not self or state.released or self.closed:
+    def check(self, state: s._State) -> State:
+        if (
+            not isinstance(state, State)
+            or state.scope is not self
+            or state.released
+            or self.closed
+        ):
             raise Fault("ownership")
+        return state
 
-    def validate(self, state: State, *, retained_tokens: int) -> None:
-        self.check(state)
-        self.hit("validate")
-        if state.cursor != retained_tokens:
-            raise Fault()
+    def validate(self, state: s._State, *, retained_tokens: int) -> None:
+        state = self.check(state)
+        state.validated = False
+        try:
+            self.hit("validate")
+            if state.cursor != retained_tokens:
+                raise Fault()
+        except BaseException:
+            state.origin = None
+            state.origin_bindable = False
+            raise
+        state.validated = True
 
-    def fork(self, state: State) -> State:
-        self.check(state)
+    def bind_origin(
+        self, state: s._State, *, tokens: tuple[int, ...], origin: ReplayOrigin
+    ) -> None:
+        state = self.check(state)
+        self.hit("bind_origin")
+        bindable = state.origin_bindable
+        state.origin_bindable = False
+        if (
+            not bindable
+            or not state.validated
+            or state.origin is not None
+            or state.tokens != tokens
+            or len(tokens) != state.cursor
+            or state.cursor != origin.cursor
+            or token_digest(tokens) != origin.tokens_sha256
+        ):
+            raise Fault("incompatible")
+        state.origin = origin
+
+    def validate_origin(self, state: s._State, *, expected: ReplayOrigin) -> None:
+        state = self.check(state)
+        self.hit("validate_origin")
+        if (
+            state.origin != expected
+            or state.cursor != expected.cursor
+            or token_digest(state.tokens) != expected.tokens_sha256
+        ):
+            raise Fault("incompatible")
+
+    def fork(self, state: s._State) -> State:
+        state = self.check(state)
         branch = self.allocate(state.tokens)
         branch.layers = copy.deepcopy(state.layers)
         self.hit("fork")
         return branch
 
-    def answer(self, state: State, query: Query) -> tuple[int, ...]:
-        self.check(state)
+    def answer(self, scratch: s._State, query: Query) -> tuple[int, ...]:
+        state = self.check(scratch)
+        state.origin = None
+        state.origin_bindable = False
         state.layers[0]["conv"][0] += 1000
         state.layers[0]["recurrent"].append(999)
         self.attempted += len(query.tokens)
@@ -133,11 +185,13 @@ class Scope:
         self.fail_ledger = "answer-ledger" in self.faults
         return output
 
-    def release(self, state: State) -> None:
-        if state.scope is not self:
+    def release(self, state: s._State) -> None:
+        if not isinstance(state, State) or state.scope is not self:
             raise Fault("ownership")
         if state.released:
             return
+        state.origin = None
+        state.origin_bindable = False
         self.hit("release")
         state.released = True
 
@@ -357,7 +411,7 @@ def test_admission_before_loading(
         a, _ = edits(source)
         workload = Workload((a, Ask(source.base, Query("q", (3,), 2))))
     elif change == "foreign":
-        other = replace(source.base, source=Digest("9" * 64))
+        other = replace(source.base, source=SourceId("9" * 64))
         workload = Workload((Ask(other, Query("q", (3,), 2)),))
     elif change == "output":
         plan.output.mkdir(parents=True)
@@ -394,9 +448,13 @@ def test_runtime_union_orders_anchor_and_noop(
     weights = Weights(source)
     endpoints = []
     for groups in (({"A"}, {"C"}), ({"C"}, {"A"}), ({"A", "C"},)):
-        runtime = s._TreatmentRuntime(source, plan_for(tmp_path, source), weights)
+        plan = plan_for(tmp_path, source)
+        runtime = s._TreatmentRuntime(
+            source, plan, weights, attestation=s._attest(weights, plan.execution)
+        )
         runtime.setup(FullReplay())
         original = runtime._original
+        assert isinstance(original, State)
         assert original is runtime._accepted
         for group in groups:
             assert runtime.revision is not None
@@ -406,12 +464,14 @@ def test_runtime_union_orders_anchor_and_noop(
             assert result.outcome == "accepted" and result.adopted
             assert runtime._original is original and not original.released
         scope = weights.scopes[-1]
-        assert runtime._accepted.tokens == (1, 20)
-        assert runtime._accepted.cursor == 2
-        endpoints.append(runtime.revision)
         accepted = runtime._accepted
+        assert isinstance(accepted, State)
+        assert accepted.tokens == (1, 20)
+        assert accepted.cursor == 2
+        endpoints.append(runtime.revision)
         calls = scope.calls.copy()
         for ids in (frozenset(), frozenset({RecordId("A")})):
+            assert runtime.revision is not None
             row = runtime.delete(source.delete(runtime.revision, ids))
             assert row.outcome == "unchanged" and not row.adopted
             assert runtime._accepted is accepted
@@ -438,10 +498,14 @@ def test_runtime_scratch_isolation_and_parent_after_failure(
     tmp_path: Path, source: SealedSource
 ) -> None:
     weights = Weights(source)
-    runtime = s._TreatmentRuntime(source, plan_for(tmp_path, source), weights)
+    plan = plan_for(tmp_path, source)
+    runtime = s._TreatmentRuntime(
+        source, plan, weights, attestation=s._attest(weights, plan.execution)
+    )
     runtime.setup(FullReplay())
     scope = weights.scopes[0]
     parent = runtime._accepted
+    assert isinstance(parent, State)
     initial = copy.deepcopy(parent.layers)
     for query in (Query("a", (3,), 2), Query("b", (4,), 2), Query("a", (3,), 2)):
         result = runtime.answer(source.base, query)
@@ -536,13 +600,16 @@ def test_report_duplicate_methods_artifact_roundtrip_and_cost(
     for treatment in report.treatments:
         cost = treatment.workload_cost
         assert cost.input_tokens == 8 and cost.emitted_tokens == 2
+        assert cost.memory is not None
         assert cost.memory.peak_owned_bytes == 200
         assert cost.memory.cuda_peak_allocated_bytes == 1200
         assert cost.gpu_ns is None and cost.isolated_host_peak_bytes is None
+        assert cost.wall_ns is not None and treatment.teardown_cost.wall_ns is not None
         assert (
             treatment.workload_plus_teardown.wall_ns
             == cost.wall_ns + treatment.teardown_cost.wall_ns
         )
+        assert treatment.teardown_cost.memory is not None
         assert treatment.teardown_cost.memory.live_states == 0
     index = json.loads(report.artifacts.read_text())
     for item in index["files"]:
@@ -570,6 +637,7 @@ def test_report_primary_group_cleanup_and_unsafe_stop(
     weights = Weights(source, ({"answer": grouped}, {}))
     report = run(monkeypatch, tmp_path, source, workload, weights, methods=2)
     event = report.treatments[0].events[0]
+    assert event.error is not None
     assert event.error.kind == "backend"
     assert [error.kind for error in event.cleanup_errors] == ["device", "ownership"]
     assert report.treatments[1].status == "skipped"
@@ -585,6 +653,7 @@ def test_report_partial_answer_counters(
     weights = Weights(source, ({"answer": PartialAnswer()},))
     report = run(monkeypatch, tmp_path, source, workload, weights)
     answer = report.treatments[0].events[0].answer
+    assert answer is not None
     assert (
         answer.tokens == (91,)
         and answer.output_status == "partial"
@@ -615,7 +684,11 @@ def test_cost_post_resource_failure_retains_measurements_and_answer(
         memory = original_ledger(scope)
         if scope.after_answer_peak:
             memory = replace(memory, cuda_peak_allocated_bytes=1000 + scope.peak)
-            return replace(memory, **{peak_field: 999999})
+            return (
+                replace(memory, cuda_peak_allocated_bytes=999999)
+                if peak_field == "cuda_peak_allocated_bytes"
+                else replace(memory, cuda_peak_reserved_bytes=999999)
+            )
         return memory
 
     monkeypatch.setattr(Scope, "ledger", ledger)
@@ -624,6 +697,7 @@ def test_cost_post_resource_failure_retains_measurements_and_answer(
     report = run(monkeypatch, tmp_path, source, workload, weights)
     event = report.treatments[0].events[0]
     attempt = next(a for a in event.attempts if a.stage == "ask.answer")
+    assert event.answer is not None and attempt.error is not None
     assert event.outcome == "failed" and event.answer.output_status == "complete"
     assert event.answer.tokens == (6, 2)
     assert attempt.error.kind == "budget" and attempt.cost.coverage == "partial"
@@ -644,7 +718,8 @@ def test_report_ledger_failure_does_not_bypass_cleanup(
     assert weights.scopes[0].calls["close"] == 1 and weights.closed
     assert all(state.released for state in weights.scopes[0].states)
     assert report.treatments[0].workload_cost.coverage == "partial"
-    assert report.treatments[0].events[0].answer.tokens == (6, 2)
+    answer = report.treatments[0].events[0].answer
+    assert answer is not None and answer.tokens == (6, 2)
 
 
 def test_report_adapter_close_and_multiple_release_errors(
@@ -663,6 +738,7 @@ def test_report_adapter_close_and_multiple_release_errors(
     report = run(monkeypatch, tmp_path, source, Workload((a,)), weights)
     treatment = report.treatments[0]
     assert treatment.workload_complete and not treatment.teardown_complete
+    assert treatment.primary_error is not None
     assert treatment.primary_error.kind == "method-close"
     assert [e.kind for e in treatment.cleanup_errors] == [
         "method-close",
@@ -701,6 +777,7 @@ def test_method_close_error_precedes_later_teardown_timer_error(
     weights = Weights(source)
     report = run(monkeypatch, tmp_path, source, Workload(()), weights, methods=2)
     treatment = report.treatments[0]
+    assert report.primary_error is not None and treatment.primary_error is not None
     assert report.primary_error.kind == treatment.primary_error.kind == "method-close"
     assert [(error.kind, error.stage) for error in treatment.cleanup_errors] == [
         ("method-close", "teardown.method"),
@@ -769,14 +846,24 @@ def test_report_refused_artifact_size_and_write_failure(
     )
     original = Path.open
 
-    def broken(path: Path, *args: object, **kwargs: object) -> object:
+    @contextmanager
+    def broken(
+        path: Path,
+        mode: str = "r",
+        buffering: int = -1,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> Iterator[object]:
         if path.name == "index.json":
             raise OSError("no write")
-        return original(path, *args, **kwargs)
+        with original(path, mode, buffering, encoding, errors, newline) as stream:
+            yield stream
 
     monkeypatch.setattr(Path, "open", broken)
     with pytest.raises(s.StudyArtifactError) as caught:
         run(monkeypatch, tmp_path, source, workload, Weights(source), plan=second)
+    assert caught.value.report.primary_error is not None
     assert caught.value.report.primary_error.stage == "publication"
 
 
@@ -803,12 +890,17 @@ def test_cost_fake_clock_phase_aggregation(
 ) -> None:
     ticks = iter(range(0, 100000, 10))
     cpu = iter(range(0, 100000, 3))
-    monkeypatch.setattr(s.time, "perf_counter_ns", lambda: next(ticks))
-    monkeypatch.setattr(s.time, "process_time_ns", lambda: next(cpu))
+    monkeypatch.setattr(time, "perf_counter_ns", lambda: next(ticks))
+    monkeypatch.setattr(time, "process_time_ns", lambda: next(cpu))
     report = run(monkeypatch, tmp_path, source, Workload(()))
     treatment = report.treatments[0]
     assert treatment.workload_cost.input_tokens == 6
+    assert treatment.workload_cost.memory is not None
     assert treatment.workload_cost.memory.peak_owned_bytes == 100
+    assert treatment.workload_cost.wall_ns is not None
+    assert treatment.workload_cost.cpu_ns is not None
+    assert treatment.teardown_cost.wall_ns is not None
+    assert treatment.teardown_cost.cpu_ns is not None
     assert (
         treatment.workload_plus_teardown.wall_ns
         == treatment.workload_cost.wall_ns + treatment.teardown_cost.wall_ns
@@ -827,7 +919,11 @@ def test_report_phase_boundary_ledger_fault_always_cleans(
     tripped = False
 
     def finish(
-        mark: s._Mark, window: str, backend: object = None, *, partial: bool = False
+        mark: s._Mark,
+        window: str,
+        backend: s._StateBackend | None = None,
+        *,
+        partial: bool = False,
     ) -> s.RuntimeCost:
         nonlocal tripped
         if (
@@ -842,7 +938,9 @@ def test_report_phase_boundary_ledger_fault_always_cleans(
             raise Fault("device")
         return original_finish(mark, window, backend, partial=partial)
 
-    def begin(backend: object, stage: str) -> tuple[s._Mark, tuple[s._Error, ...]]:
+    def begin(
+        backend: s._StateBackend | None, stage: str
+    ) -> tuple[s._Mark | None, tuple[s._Error, ...]]:
         nonlocal tripped
         if boundary == "teardown-start" and stage == "teardown" and not tripped:
             tripped = True
@@ -866,22 +964,25 @@ def test_runtime_rejected_candidate_preserves_parent_and_disposal_errors(
     tmp_path: Path, source: SealedSource
 ) -> None:
     weights = Weights(source)
-    runtime = s._TreatmentRuntime(source, plan_for(tmp_path, source), weights)
+    plan = plan_for(tmp_path, source)
+    runtime = s._TreatmentRuntime(
+        source, plan, weights, attestation=s._attest(weights, plan.execution)
+    )
     runtime.setup(FullReplay())
     scope = weights.scopes[0]
     original = runtime._accepted
+    assert isinstance(original, State)
     scope.faults["validate:2"] = Fault("nonfinite")
     first, _ = edits(source)
     result = runtime.delete(first.request)
     assert not result.adopted and result.accepted_after == source.base.id
     assert scope.states[1].released and not original.released
-    assert runtime.answer(source.base, Query("preserved", (3,), 2)).answer.tokens == (
-        6,
-        2,
-    )
+    answer = runtime.answer(source.base, Query("preserved", (3,), 2)).answer
+    assert answer is not None and answer.tokens == (6, 2)
     scope.faults["validate"] = Fault("nonfinite")
     scope.faults["release"] = Fault("ownership")
     failed = runtime.delete(first.request)
+    assert failed.error is not None
     assert failed.error.kind == "nonfinite"
     assert [e.kind for e in failed.cleanup_errors] == ["ownership"]
     assert failed.accepted_after == source.base.id
@@ -895,17 +996,22 @@ def test_runtime_measured_admission_distinguishes_stale_from_malformed(
     tmp_path: Path, source: SealedSource
 ) -> None:
     weights = Weights(source)
-    runtime = s._TreatmentRuntime(source, plan_for(tmp_path, source), weights)
+    plan = plan_for(tmp_path, source)
+    runtime = s._TreatmentRuntime(
+        source, plan, weights, attestation=s._attest(weights, plan.execution)
+    )
     runtime.setup(FullReplay())
     first, _ = edits(source)
     assert runtime.delete(first.request).adopted
     calls = weights.scopes[0].calls["replay"]
     stale = runtime.delete(first.request)
+    assert stale.error is not None
     assert stale.error.kind == "stale" and not stale.adopted
     forged = replace(
         first.request, target=replace(first.request.target, retained_tokens=123)
     )
     invalid = runtime.delete(forged)
+    assert invalid.error is not None
     assert invalid.error.kind == "malformed" and not invalid.adopted
     assert weights.scopes[0].calls["replay"] == calls
     runtime.close()
@@ -915,14 +1021,15 @@ def test_report_proposal_failure_and_method_setup_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: SealedSource
 ) -> None:
     class BadProposal(_BoundReplay):
-        def propose(self, target: object, *, base: None = None) -> None:
+        def propose(self, target: Revision, *, base: None = None) -> _ReplayProposal:
             raise Fault("proposal")
 
     monkeypatch.setattr(s, "_bind_method", lambda _: BadProposal())
     first, _ = edits(source)
     weights = Weights(source)
     report = run(monkeypatch, tmp_path, source, Workload((first,)), weights)
-    assert report.treatments[0].events[0].error.kind == "proposal"
+    error = report.treatments[0].events[0].error
+    assert error is not None and error.kind == "proposal"
     assert weights.scopes[0].calls["replay"] == 1
     assert weights.closed
 
@@ -935,7 +1042,8 @@ def test_report_proposal_failure_and_method_setup_error(
         plan_for(tmp_path, source), output=tmp_path / "artifacts" / "method-fails"
     )
     report = run(monkeypatch, tmp_path, source, Workload(()), weights, plan=plan)
-    assert report.treatments[0].primary_error.kind == "method-setup"
+    error = report.treatments[0].primary_error
+    assert error is not None and error.kind == "method-setup"
     assert not weights.scopes and weights.closed
 
 
@@ -946,7 +1054,8 @@ def test_report_unsafe_operation_stops_all_treatments(
     first, _ = edits(source)
     weights = Weights(source, ({"replay:2": Fault(kind)}, {}))
     report = run(monkeypatch, tmp_path, source, Workload((first,)), weights, methods=2)
-    assert report.treatments[0].primary_error.kind == kind
+    error = report.treatments[0].primary_error
+    assert error is not None and error.kind == kind
     assert report.treatments[1].status == "skipped"
     assert len(weights.scopes) == 1 and weights.closed
 
@@ -959,7 +1068,9 @@ def test_report_shared_close_failure_preserves_workload_and_answer(
     workload = Workload((Ask(source.base, Query("q", (3,), 2)),))
     report = run(monkeypatch, tmp_path, source, workload, weights)
     assert report.treatments[0].status == "complete"
-    assert report.treatments[0].events[0].answer.tokens == (6, 2)
+    answer = report.treatments[0].events[0].answer
+    assert answer is not None and answer.tokens == (6, 2)
+    assert report.primary_error is not None
     assert report.status == "partial" and report.primary_error.kind == "ownership"
     assert len(report.shared_teardown_attempts) == 1
 
@@ -987,7 +1098,7 @@ def test_report_budget_bounds_and_immutable_scalar_evidence(
     from dataclasses import FrozenInstanceError
 
     with pytest.raises(FrozenInstanceError):
-        report.status = "failed"
+        report.__setattr__("status", "failed")
     assert "State(" not in json.dumps(s._scalar(report))
     index = json.loads(report.artifacts.read_text())
     assert (
@@ -1011,7 +1122,8 @@ def test_cost_missing_device_peak_blocks_real_expansion_and_host_gate(
     monkeypatch.setattr(Scope, "ledger", no_peak)
     weights = Weights(source)
     report = run(monkeypatch, tmp_path, source, Workload(()), weights, methods=2)
-    assert report.treatments[0].primary_error.kind == "incompatible"
+    error = report.treatments[0].primary_error
+    assert error is not None and error.kind == "incompatible"
     assert report.treatments[1].status == "skipped"
     assert not weights.scopes[0].states and weights.closed
     plan = plan_for(tmp_path, source)
@@ -1026,6 +1138,7 @@ def test_cost_missing_device_peak_blocks_real_expansion_and_host_gate(
     report = s.run_study(
         source=source, workload=Workload(()), plan=plan, methods=(FullReplay(),)
     )
+    assert report.primary_error is not None
     assert report.primary_error.kind == "budget" and report.skipped_treatments == 1
 
 
@@ -1153,6 +1266,8 @@ def test_timer_helper_fault_preserves_answers_and_all_cleanup(
     workload = Workload((Ask(source.base, Query("q", (3,), 2)),))
     report = run(monkeypatch, tmp_path, source, workload, weights, methods=2)
     treatment = report.treatments[0]
+    assert treatment.primary_error is not None
+    assert treatment.events[0].answer is not None
     assert failures and treatment.primary_error.kind == "timer-1"
     assert treatment.events[0].answer.tokens == (6, 2)
     assert treatment.events[0].answer.output_status == "complete"
@@ -1178,6 +1293,7 @@ def test_wrapped_group_keeps_partial_answer_and_unsafe_leaves(
     workload = Workload((Ask(source.base, Query("q", (3,), 2)),))
     report = run(monkeypatch, tmp_path, source, workload, weights, methods=2)
     event = report.treatments[0].events[0]
+    assert event.answer is not None and event.error is not None
     assert event.answer.tokens == (91,) and event.answer.output_status == "partial"
     assert event.error.kind == "device"
     assert [error.kind for error in event.cleanup_errors] == ["backend"]
@@ -1229,6 +1345,8 @@ def test_primary_answer_error_precedes_persistent_timer_cleanup_errors(
     else:
         report = run(monkeypatch, tmp_path, source, workload, weights, methods=2)
     event = report.treatments[0].events[0]
+    assert event.error is not None and report.primary_error is not None
+    assert event.answer is not None
     assert event.error.kind == report.primary_error.kind == "device"
     assert [error.kind for error in event.cleanup_errors] == [
         "timer-1",
@@ -1271,6 +1389,8 @@ def test_parent_deadline_checks_operation_boundaries_and_never_block_cleanup(
     )
     assert expired_calls == 1
     treatment = report.treatments[0]
+    assert treatment.events[0].error is not None
+    assert treatment.events[0].answer is not None
     assert treatment.events[0].error.stage == "ask.answer.boundary"
     assert treatment.events[0].error.kind == "budget"
     assert treatment.events[0].answer.tokens == (6, 2)
@@ -1360,6 +1480,7 @@ def test_preparation_persistence_copy_and_aggregate_cap(
     limited = run(monkeypatch, tmp_path, source, Workload(()), plan=plan)
     assert limited.primary_error is not None and limited.primary_error.kind == "budget"
     assert limited.treatments[0].teardown_complete
+    assert limited.treatments[0].teardown_cost.memory is not None
     assert limited.treatments[0].teardown_cost.memory.attempted_input_tokens == 10
 
 
@@ -1435,7 +1556,13 @@ def test_closed_scope_graph_ownership_stops_next_treatment(
 
     def ledger(scope: Scope) -> s._Memory:
         memory = original(scope)
-        return replace(memory, **{field: 1}) if scope.closed else memory
+        if not scope.closed:
+            return memory
+        return (
+            replace(memory, live_workspace_bytes=1)
+            if field == "live_workspace_bytes"
+            else replace(memory, live_graphs=1)
+        )
 
     monkeypatch.setattr(Scope, "ledger", ledger)
     weights = Weights(source)
@@ -1443,6 +1570,320 @@ def test_closed_scope_graph_ownership_stops_next_treatment(
     first, second = report.treatments
     assert first.primary_error is not None and first.primary_error.kind == "ownership"
     assert not first.teardown_complete and second.status == "skipped"
+    assert first.teardown_cost.memory is not None
     assert first.teardown_cost.memory.live_states == 0
     assert getattr(first.teardown_cost.memory, field) == 1
     assert len(weights.scopes) == 1 and weights.closed
+
+
+def _canonical_runtime(
+    tmp_path: Path, source: SealedSource
+) -> tuple[s._TreatmentRuntime, Weights, Scope]:
+    weights = Weights(source)
+    plan = plan_for(tmp_path, source)
+    runtime = s._TreatmentRuntime(
+        source, plan, weights, attestation=s._attest(weights, plan.execution)
+    )
+    runtime.setup(FullReplay())
+    return runtime, weights, weights.scopes[-1]
+
+
+def test_canonical_origin_valid_runtime_replays_exact_tokens_and_keeps_arithmetic(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: SealedSource
+) -> None:
+    runtime, weights, scope = _canonical_runtime(tmp_path, source)
+    resolved: list[tuple[Revision, tuple[int, ...]]] = []
+    retained = SealedSource.retained_tokens
+
+    def resolve(source: SealedSource, revision: Revision) -> tuple[int, ...]:
+        tokens = retained(source, revision)
+        resolved.append((revision, tokens))
+        return tokens
+
+    monkeypatch.setattr(SealedSource, "retained_tokens", resolve)
+    original = scope.states[0]
+    origin = original.origin
+    assert origin is not None and original.validated
+    assert origin.source_id == source.id and origin.revision_id == source.base.id
+    assert origin.tokens_sha256 == hashlib.sha256(b"[1,10,11,20,30,31]").hexdigest()
+    result = runtime.answer(source.base, Query("before", (3,), 2))
+    assert result.answer is not None and result.answer.tokens == (6, 2)
+    assert original.origin == origin and scope.states[-1].origin is None
+    first, _ = edits(source)
+    assert runtime.delete(first.request).adopted
+    accepted = scope.states[-1]
+    assert accepted.tokens == source.retained_tokens(first.request.target)
+    assert accepted.origin is not None
+    assert accepted.origin.revision_id == first.request.target.id
+    assert accepted.origin.tokens_sha256 == token_digest(accepted.tokens)
+    assert original.origin == origin and not original.released
+    result = runtime.answer(first.request.target, Query("after", (3,), 2))
+    assert result.answer is not None and result.answer.tokens == (85, 2)
+    assert [revision for revision, _ in resolved].count(source.base) >= 2
+    assert any(revision == first.request.target for revision, _ in resolved)
+    assert scope.inputs == scope.attempted == 14 and scope.emitted == 4
+    assert runtime.close() == ()
+    assert all(state.origin is None and state.released for state in scope.states)
+    assert not runtime._owned and runtime._accepted_origin is None
+    assert not weights.closed
+
+
+@pytest.mark.parametrize("operation", ["answer", "delete"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "source",
+        "revision",
+        "tokens",
+        "cursor",
+        "execution",
+        "tokenization-artifact",
+        "tokenization-options",
+        "tokenization-policy",
+        "tokenization-bos",
+        "attestation",
+        "foreign-scope",
+        "unstamped",
+    ],
+)
+def test_canonical_origin_rejects_before_answer_fork_or_deletion_proposal(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source: SealedSource,
+    operation: str,
+    change: str,
+) -> None:
+    runtime, weights, scope = _canonical_runtime(tmp_path, source)
+    state = scope.states[0]
+    origin = state.origin
+    assert origin is not None
+    if change in ("source", "revision"):
+        state.origin = (
+            replace(origin, source_id=SourceId("f" * 64))
+            if change == "source"
+            else replace(origin, revision_id=RevisionId("f" * 64))
+        )
+    elif change == "tokens":
+        state.tokens = (1, 10, 12, 20, 30, 31)
+    elif change == "cursor":
+        state.cursor += 1
+    elif change == "execution":
+        runtime.plan = replace(
+            runtime.plan,
+            execution=replace(runtime.plan.execution, configuration=Digest("f" * 64)),
+        )
+    elif change.startswith("tokenization-"):
+        pin = runtime.plan.execution.tokenization
+        part = change.removeprefix("tokenization-")
+        pin = (
+            replace(pin, artifact=Digest("f" * 64))
+            if part == "artifact"
+            else replace(pin, options=Digest("f" * 64))
+            if part == "options"
+            else replace(pin, policy="original-token-boundaries-v1")
+            if part == "policy"
+            else replace(pin, bos_id=9)
+        )
+        runtime.plan = replace(
+            runtime.plan, execution=replace(runtime.plan.execution, tokenization=pin)
+        )
+    elif change == "attestation":
+        runtime._attestation += b" "
+    elif change == "foreign-scope":
+        foreign = weights.scope().allocate(state.tokens)
+        foreign.origin = origin
+        runtime._accepted = foreign
+    else:
+        state.origin = None
+    proposed: list[Revision] = []
+    propose = _BoundReplay.propose
+
+    def record_proposal(
+        method: _BoundReplay, target: Revision, *, base: None = None
+    ) -> _ReplayProposal:
+        proposed.append(target)
+        return propose(method, target, base=base)
+
+    monkeypatch.setattr(_BoundReplay, "propose", record_proposal)
+    before = scope.calls.copy()
+    result = (
+        runtime.answer(source.base, Query("blocked", (3,), 2))
+        if operation == "answer"
+        else runtime.delete(edits(source)[0].request)
+    )
+    assert result.outcome == "failed" and not result.adopted
+    assert result.error is not None
+    assert result.error.stage == (
+        "ask.origin" if operation == "answer" else "delete.origin"
+    )
+    assert not proposed
+    for name in ("fork", "answer", "replay", "bind_origin"):
+        assert scope.calls[name] == before[name]
+    assert runtime.revision == source.base
+    assert runtime.close() == ()
+    for other in weights.scopes[1:]:
+        other.close()
+
+
+@pytest.mark.parametrize("operation", ["answer", "delete"])
+def test_canonical_origin_recomputes_source_tokens_at_each_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source: SealedSource,
+    operation: str,
+) -> None:
+    runtime, _, scope = _canonical_runtime(tmp_path, source)
+    retained = SealedSource.retained_tokens
+
+    def changed(source: SealedSource, revision: Revision) -> tuple[int, ...]:
+        tokens = retained(source, revision)
+        return (*tokens[:-1], 32)
+
+    monkeypatch.setattr(SealedSource, "retained_tokens", changed)
+    result = (
+        runtime.answer(source.base, Query("blocked", (3,), 2))
+        if operation == "answer"
+        else runtime.delete(edits(source)[0].request)
+    )
+    assert result.outcome == "failed" and result.error is not None
+    assert result.error.stage.endswith(".origin")
+    assert scope.calls["replay"] == 1
+    assert scope.calls["fork"] == scope.calls["answer"] == 0
+    assert runtime.close() == ()
+
+
+@pytest.mark.parametrize("operation", ["answer", "delete"])
+def test_canonical_origin_rejects_original_state_after_revision_adoption(
+    tmp_path: Path, source: SealedSource, operation: str
+) -> None:
+    runtime, _, scope = _canonical_runtime(tmp_path, source)
+    first, second = edits(source)
+    assert runtime.delete(first.request).adopted
+    runtime._accepted = scope.states[0]
+    before = scope.calls.copy()
+    result = (
+        runtime.answer(first.request.target, Query("stale", (3,), 2))
+        if operation == "answer"
+        else runtime.delete(second.request)
+    )
+    assert result.outcome == "failed" and result.error is not None
+    assert result.error.stage.endswith(".origin")
+    assert scope.calls["fork"] == before["fork"]
+    assert scope.calls["replay"] == before["replay"]
+    assert runtime.close() == ()
+
+
+@pytest.mark.parametrize("phase", ["setup", "delete"])
+@pytest.mark.parametrize(
+    "failure", ["replay", "validate", "bind_origin", "validate_origin"]
+)
+def test_canonical_origin_failed_candidate_is_never_adopted_and_is_cleared(
+    tmp_path: Path, source: SealedSource, phase: str, failure: str
+) -> None:
+    weights = Weights(source)
+    plan = plan_for(tmp_path, source)
+    runtime = s._TreatmentRuntime(
+        source, plan, weights, attestation=s._attest(weights, plan.execution)
+    )
+    if phase == "setup":
+        weights.configurations = ({failure: Fault()},)
+        with pytest.raises(s._StepFailed):
+            runtime.setup(FullReplay())
+        assert runtime._accepted is None and runtime.revision is None
+    else:
+        runtime.setup(FullReplay())
+        scope = weights.scopes[0]
+        # The first origin check protects the prior, the second checks the candidate.
+        key = "validate_origin:3" if failure == "validate_origin" else failure
+        scope.faults[key] = Fault()
+        result = runtime.delete(edits(source)[0].request)
+        assert result.outcome == "failed" and not result.adopted
+        assert runtime.revision == source.base
+        assert runtime._accepted is scope.states[0]
+        if failure != "replay":
+            assert scope.states[-1].released
+            assert scope.states[-1].origin is None
+    scope = weights.scopes[0]
+    if failure in ("replay", "validate"):
+        assert scope.calls["bind_origin"] == (0 if phase == "setup" else 1)
+    assert runtime.close() == ()
+    assert all(state.released and state.origin is None for state in scope.states)
+
+
+@pytest.mark.parametrize("borrowed", [False, True])
+def test_canonical_origin_execute_study_binds_raw_attestation_without_artifacts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source: SealedSource,
+    borrowed: bool,
+) -> None:
+    weights = Weights(source)
+    weights.provenance.update(
+        execution_policy="fixture-policy",
+        execution_policy_detail="fixture-detail",
+        execution_source_sha256="f" * 64,
+    )
+    plan = plan_for(tmp_path, source)
+    raw = s._attest(weights, plan.execution)
+    bound: list[ReplayOrigin] = []
+    published: list[bytes | None] = []
+    bind = Scope.bind_origin
+
+    def capture_bind(
+        scope: Scope, state: s._State, *, tokens: tuple[int, ...], origin: ReplayOrigin
+    ) -> None:
+        bind(scope, state, tokens=tokens, origin=origin)
+        bound.append(origin)
+
+    def publish(
+        output: Path,
+        manifest: bytes,
+        provenance: bytes | None,
+        report: s.StudyReport,
+        limit: int,
+    ) -> s.StudyReport:
+        published.append(provenance)
+        return report
+
+    monkeypatch.setattr(Scope, "bind_origin", capture_bind)
+    monkeypatch.setattr(s, "_load_weights", lambda _: weights)
+    monkeypatch.setattr(s, "_publish", publish)
+    monkeypatch.setattr(Path, "mkdir", lambda *args, **kwargs: None)
+    if borrowed:
+        report = s._run_study_with_weights(
+            source=source,
+            workload=_EMPTY_WORKLOAD,
+            plan=plan,
+            methods=(FullReplay(), FullReplay()),
+            weights=weights,
+            attestation=raw,
+        )
+    else:
+        report = s.run_study(
+            source=source,
+            workload=_EMPTY_WORKLOAD,
+            plan=plan,
+            methods=(FullReplay(), FullReplay()),
+        )
+    assert report.status == "complete" and report.complete_treatments == 2
+    assert len(bound) == 2
+    for origin in bound:
+        assert (
+            origin.execution_pin_sha256
+            == hashlib.sha256(s._encode(plan.execution)).hexdigest()
+        )
+        assert origin.attestation_sha256 == hashlib.sha256(raw).hexdigest()
+    wrapper = s._encode(
+        {
+            "parent_execution_evidence_sha256": hashlib.sha256(raw).hexdigest(),
+            "shared_weights_lifetime": "owned by parent assay",
+        }
+    )
+    assert published == [wrapper if borrowed else raw]
+    assert bound[0].attestation_sha256 != hashlib.sha256(wrapper).hexdigest()
+    assert weights.closed is (not borrowed)
+    assert all(scope.closed for scope in weights.scopes)
+    assert all(
+        state.origin is None for scope in weights.scopes for state in scope.states
+    )
+    assert not plan.output.exists()
