@@ -293,7 +293,7 @@ class FrozenModel:
             "unexplained_unexpected_keys": [],
             "numerical_policy": "fixed-token-step-v1 default; BF16 weights/activations; FP32 value-first recurrent state; no autograd; whole-input and segmented FLA fused/chunk execution available only as distinct diagnostics",
             "execution_policy": TOKEN_GRAPH_POLICY,
-            "execution_policy_detail": "Empty first token eager; initialized q_len=1 whole-model CUDA graph; eval/no_grad/use_cache/logits_to_keep=1; 24 FP32 recurrent outputs copied into static inputs; 72 BF16 convolution buffers updated in place; finite logits checked each token, distinct state reduction checked at replay/query/feedback boundaries; exclusive per-scope workspace/pool; durable state and cloned readout exported once per replay or answer; three real warmups and one capture-validation replay charged as preparation inputs",
+            "execution_policy_detail": "Empty first token eager; initialized q_len=1 whole-model CUDA graph and separate 96-field state-validation CUDA graph, each with a private pool; eval/no_grad/use_cache/logits_to_keep=1; 24 FP32 recurrent outputs copied into static inputs; 72 BF16 convolution buffers updated in place; finite logits checked each token, state-validation graph replayed at replay/query/feedback boundaries; exclusive per-scope workspace; durable state and cloned readout exported once per replay or answer; three real warmups and one capture-validation replay charged as preparation inputs; state-validation warmup, capture and initialization consume no model input and are charged inside capture-recording",
             "execution_source_sha256": file_digest(Path(__file__)),
             "cache_metadata_policy": "Exact pinned Cache and FLALayer; normalize unused cache-wide _seen_tokens to the independently checked per-layer cursors",
         }
@@ -470,7 +470,7 @@ def _state_tensors(cache: Cache) -> Iterator[Tensor]:
 
 
 class _TokenGraph:
-    """One scope's static storage and graph. Durable snapshots never borrow it."""
+    """One scope's static storage and graphs. Durable snapshots never borrow it."""
 
     def __init__(self, scope: StateBackend) -> None:
         self.scope = scope
@@ -483,8 +483,10 @@ class _TokenGraph:
         self.finite: Tensor | None = None
         self.state_finite: Tensor | None = None
         self.graph: torch.cuda.CUDAGraph | None = None
+        self.state_graph: torch.cuda.CUDAGraph | None = None
         self.stream: torch.cuda.Stream | None = None
         self.pool: tuple[int, int] | None = None
+        self.state_pool: tuple[int, int] | None = None
         self.cursor = 0
         self.ready = False
         self.failed = False
@@ -566,11 +568,12 @@ class _TokenGraph:
         if len(self.recurrences) != LAYERS:
             raise CompatibilityError("Captured model did not return 24 recurrences")
         self.finite = torch.isfinite(self.logits).all()
-        # Compute state validity here, but retain the eager rejection boundaries.
+        return self.logits
+
+    def _finite_body(self) -> None:
         self.state_finite = torch.stack(
             [torch.isfinite(tensor).all() for tensor in self.static]
         ).all()
-        return self.logits
 
     def _warmup(self) -> Tensor:
         result = self._body()
@@ -580,8 +583,12 @@ class _TokenGraph:
             raise CompatibilityError("Nonfinite preparation logits")
         return result
 
-    def _capture(self) -> None:
-        self.graph = torch.cuda.CUDAGraph()  # type: ignore[no-untyped-call]
+    def _capture(self, *, validation: bool = False) -> None:
+        graph = torch.cuda.CUDAGraph()  # type: ignore[no-untyped-call]
+        if validation:
+            self.state_graph = graph
+        else:
+            self.graph = graph
         assert self.stream is not None
         failures: list[BaseException] = []
         try:
@@ -589,11 +596,20 @@ class _TokenGraph:
             # Keep an outer stream context and preserve the body error separately.
             with torch.no_grad(), torch.cuda.stream(self.stream):
                 try:
-                    with torch.cuda.graph(self.graph, stream=self.stream):
+                    with torch.cuda.graph(graph, stream=self.stream):
                         try:
-                            self._body()
+                            if validation:
+                                self._finite_body()
+                            else:
+                                self._body()
                         except BaseException as error:
                             failures.append(error)
+                    # Register the pool before stream restoration or synchronization.
+                    pool = graph.pool()  # type: ignore[no-untyped-call]
+                    if validation:
+                        self.state_pool = pool
+                    else:
+                        self.pool = pool
                 except BaseException as error:
                     failures.append(error)
         except BaseException as error:
@@ -603,7 +619,6 @@ class _TokenGraph:
         if failures:
             raise BaseExceptionGroup("Graph capture and cleanup failed", failures)
         self.stream.synchronize()
-        self.pool = self.graph.pool()  # type: ignore[no-untyped-call]
 
     def _replay(self) -> Tensor:
         assert (
@@ -671,14 +686,27 @@ class _TokenGraph:
                     "status": "attempted",
                 }
                 self.scope._preparation_events.append(capture_row)
+                reset_before = self.scope._preparation_reset_ns
                 try:
                     self._capture()
+                    self._reset_preparation(source)
+                    with torch.no_grad(), torch.cuda.stream(self.stream):
+                        self._finite_body()
+                        self.stream.synchronize()
+                    self._capture(validation=True)
+                    assert self.state_graph is not None
+                    self.state_graph.replay()  # type: ignore[no-untyped-call]
+                    self.scope._weights.synchronize()
                     capture_row["status"] = "completed"
                 finally:
-                    capture_row["wall_ns"] = time.perf_counter_ns() - capture_start
+                    # Restoration is already charged in the separate reset window.
+                    capture_row["wall_ns"] = (
+                        time.perf_counter_ns()
+                        - capture_start
+                        - (self.scope._preparation_reset_ns - reset_before)
+                    )
                 # Capture records kernels and mutates Python references/cursors.
                 # Only this explicit replay executes the captured preparation token.
-                self._reset_preparation(source)
                 self.scope._prepare_forward("capture-validation", self._replay)
             except BaseException as error:
                 primary = error
@@ -725,7 +753,8 @@ class _TokenGraph:
         return result
 
     def validate_boundary(self) -> None:
-        assert self.state_finite is not None
+        assert self.state_graph is not None and self.state_finite is not None
+        self.state_graph.replay()  # type: ignore[no-untyped-call]
         if not bool(self.state_finite.item()):
             raise CompatibilityError("Nonfinite persistent state")
         self.scope._validate_cache(self.cache, self.cursor, check_finite=False)
@@ -757,14 +786,20 @@ class _TokenGraph:
             self.scope._weights.synchronize()
         except BaseException as error:
             failures.append(error)
-        if self.graph is not None:
+        for graph, validation in ((self.graph, False), (self.state_graph, True)):
+            if graph is None:
+                continue
             try:
-                self.graph.reset()  # type: ignore[no-untyped-call]
-                self.graph = None
-                self.pool = None
+                graph.reset()  # type: ignore[no-untyped-call]
+                if validation:
+                    self.state_graph = None
+                    self.state_pool = None
+                else:
+                    self.graph = None
+                    self.pool = None
             except BaseException as error:
                 failures.append(_execution_error(error))
-        if self.graph is None:
+        if self.graph is None and self.state_graph is None:
             self.cache = None
             self.static = ()
             self.partial.clear()
@@ -904,7 +939,10 @@ class StateBackend:
             + _storage_bytes(self._graph.tensors(readout=True))
             if self._graph is not None
             else 0,
-            int(self._graph.graph is not None) if self._graph is not None else 0,
+            int(self._graph.graph is not None)
+            + int(self._graph.state_graph is not None)
+            if self._graph is not None
+            else 0,
             None if self._use_graph else 0,
             "Graph intermediates are covered by CUDA allocator allocated/reserved peaks; explicit workspace tensors are also included in owned state/readout bytes.",
             self._input_tokens - self._preparation_completed,
