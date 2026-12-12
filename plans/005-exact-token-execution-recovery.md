@@ -30,10 +30,11 @@
   diagnostic. The integrated boundary validation attempt also stopped at its
   fixed deadline with 33 of 40 pairs and 41 of 48 exact comparisons. Its
   scalar inspection and cleanup passed as failed evidence. Measured replay
-  rates still supply no full-assay fit case. A bounded known-token queue is
-  eligible for separate prototype construction under the aggregation contract
-  below. No queued execution is yet verified. Complete parity, a resource case
-  and refreshed prerequisites remain required before the verified execution
+  rates still supply no full-assay fit case. The bounded known-token queue
+  completed its separate feasibility probe with 15 exact comparisons, ten full
+  answers and clean closure. Its costs supply no improved resource case. No
+  queue adoption or dependent model stage followed. Complete parity, a resource
+  case and refreshed prerequisites remain required before the verified execution
   milestone.
 
 ## Why this work is next

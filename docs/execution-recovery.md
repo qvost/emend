@@ -3,8 +3,9 @@
 The production graph candidate has not passed the complete execution gate.
 Both long parity attempts stopped at their fixed deadlines. A separate efficient
 replay diagnostic completed its model work but failed terminal validation.
-All failed reports remain immutable. The reviewed boundary
-validation change is integrated for continued verification. No fresh assay,
+The bounded known-token queue passed its declared feasibility checks but supplied
+no full-assay resource case. All failed reports remain immutable. The reviewed
+boundary validation change is integrated for continued verification. No fresh assay,
 representation or learned stage is admitted by this milestone.
 
 [Plan 005](../plans/005-exact-token-execution-recovery.md) retains the exact
@@ -90,6 +91,79 @@ conditional extrapolation omits answers and other costs and supplies no fit
 case under 1,800 seconds. It is not a lower bound or an impossibility proof.
 No retry, preflight, replay prerequisite or assay followed this attempt.
 
+## Known-token queue feasibility
+
+Coordinator v10 reviewed and released one fixed 64-token queue probe on clean
+root `cdda463447bad8c1e654bada7f4640a46977f673`. The ignored adapter retained
+the production graph's single-token arithmetic, dtypes, first-token path,
+preparation and answers. It submitted known replay inputs on one ordered stream,
+retained each finite-logit flag and made a blocking decision after the queue.
+Device flags and the separately charged pinned host mirror each used 64 bytes.
+The prototype does not implement production persistence.
+
+Two independent reviewers found gaps in emitted-count reconciliation and
+post-operation error retention. The corrected package passed 37 scalar
+acceptance controls and 58 rejection controls. The coordinator independently
+accepted 17 correction cases and rejected 17 malformed cases without scientific
+imports. The final identity audit checked all sealed scripts and all 339 prior
+files. Compact report encoding kept every field under the unchanged 2 MiB cap.
+Only the separate coordinator release authorized model execution.
+
+The single launcher and child exited zero. The supervisor took 151.026663998
+seconds, and operations finished at 149.490957271 seconds under the fixed
+280-second operation and 290-second total limits. One bound scalar inspection
+exited zero in 0.292277207 seconds. It reported `diagnostic_passed=true` and
+`gate_passed=false`. The probe completed ten replay pairs and five answer pairs
+on one synthetic calibration stream. All 15 comparisons matched all 96 fields,
+full logits and 26 cursors. All ten answers reached 128 tokens with matching
+IDs and stopping reasons. Parent, branch and retained readout checks passed.
+
+Attempted and completed inputs both totaled 23,808, including eight preparation
+inputs. All 180 queues retained 11,240 attempted, physically confirmed and
+finite-prefix inputs, with zero unknown work. Answer emissions totaled 1,280
+and reconciled with scope ledgers. Both scopes closed with zero owned state,
+readout, workspace, graphs, device flags and host mirrors. Both graph pools
+cleared in each scope. Shared close released the model and all scopes.
+Fresh process and process-group checks found no launcher, child or inspector.
+The supervisor's after-close NVIDIA query returned no compute process.
+
+Host lifetime high-water memory was 1,805,508,608 bytes. CUDA allocated and
+reserved peaks were 1,035,064,320 and 1,176,502,272 bytes. All retained memory
+ceilings and reserves passed. Before process exit, allocator observations were
+26,476,544 allocated and 1,044,381,696 reserved bytes, separate from zero owned
+storage. Retained artifacts including closeout totaled 60,612,184 bytes under
+the fixed 67,108,864-byte ceiling. The coordinator independently verified 425
+identities, complete counts, comparisons, resource bounds and closure.
+
+Each row below retains five synchronized inclusive operation intervals. The
+first serial 577-input sample includes cold work and remains in the raw data.
+
+| Operation | Side | Minimum seconds | Median seconds | Maximum seconds |
+| --- | --- | ---: | ---: | ---: |
+| 577-input replay | Serial graph | 3.037349 | 3.041700 | 11.768943 |
+| 577-input replay | Queued graph | 3.056499 | 3.062122 | 3.357705 |
+| 1,673-input replay | Serial graph | 8.762923 | 8.787028 | 8.802455 |
+| 1,673-input replay | Queued graph | 8.844665 | 8.869452 | 8.878721 |
+| Full 128-token answer | Serial graph scope | 1.183867 | 1.191225 | 1.203772 |
+| Full 128-token answer | Queued graph scope | 1.179320 | 1.194624 | 1.231354 |
+
+The queue provides no improved resource case on these observations. CUDA event
+intervals include host gaps and measure no union of busy kernel intervals.
+Nested queue and preparation intervals cannot be added to inclusive totals.
+No tuned implementation-winner claim follows from this probe.
+
+A planning projection uses the queued long-replay median, the pooled median
+of all ten unchanged answers and the mean of the two cold preparations. It
+includes 486,254 replay inputs, 640 answers, 224 preparations, 10,970 additional
+query inputs at the serial graph rate and cold model loading. These components
+total 3,473.864 seconds before unmeasured compilation, task variation, scoring,
+publication, teardown and variability. This conditional estimate is neither a
+lower nor an upper bound. It supplies no fit case under 1,800 seconds.
+
+The coordinator released the source freeze after the independent closure
+audit. The queue evidence remains immutable. No queue adoption, retry or
+dependent preflight, replay or assay followed. Full parity remains failed.
+
 ## Existing efficient-policy diagnostic
 
 This separate attempt used the existing canonical eager, whole input and fixed
@@ -157,6 +231,15 @@ part of the source repository.
 | `integrated-graph-verification-v2/inspection-001.json` | `2e1db3e9fcd1a4caac813d4685518ecdc7339ab645a3ca2f3bd90cb716f7e9ae` |
 | `integrated-graph-verification-v2/execution-closeout-001.json` | `3e5fd1aeb8f7b03216e4302c1e465bee1d1e8132426abf9e012606d0b5af050d` |
 | `integrated-graph-verification-v2/operation-costs-001.json` | `b54ede11947a9077a12e3c6b268aabf924a2bc7e224627bf89b984708088ebee` |
+| `known-token-queue-v1/binding.json` | `ed56082c0fd99b9589f88dbe366947eb3123ba622d56ddb3ff96311707b6205e` |
+| `known-token-queue-v1/construction-seal-001.json` | `e3cc912edeee1ae4ae9af30c9dd798e6a7019ce4d1c795a67ccedc521d72c910` |
+| `known-token-queue-v1/release-queue.json` | `eadd973c7a87d591853d0286e3b4232a38d87f93377c655a896ad0a7e337478a` |
+| `known-token-queue-v1/run-001/report.json` | `6fddb5fd68087224ee31a12fc27022d1bae637348a07198549ef5f215a267f6c` |
+| `known-token-queue-v1/run-001/receipt.json` | `2e112eee1d6733e82043617f1a586b5e2fd57b0cd8ca9a65a6ae3602ad28551b` |
+| `known-token-queue-v1/inspection-001.json` | `762d024bd727e72710091883cd8d5b21fe95d434d727b119a0af81ea1ff4c70b` |
+| `known-token-queue-v1/closeout-001.json` | `674d33a9dd6e89b9af496b688469c95bd9ac62eb524d8074ce531e84eeb1e3bc` |
+| `known-token-queue-v1/cost-observations-001.json` | `d93287c3c1cf1919b023364762c52f18154a61a74193b0b0ebc681173a3e5db9` |
+| `known-token-queue-v1/closure-inventory-001.json` | `8f01c928d93eaecf27638d9cfb9a5c23f00eb3220ee886e7df75b6d939eb710e` |
 
 The coordinator audited 328 artifact identities, the component comparisons,
 resource bounds and fresh process absence. The separate scalar audit remains
@@ -165,6 +248,10 @@ status and grants no new execution authority.
 The integrated parity audit remains under
 `.cache/coordinator/verification-review-v9-001/`. Generated artifacts remain
 immutable after source-freeze release.
+The queue construction, final correction and execution audits remain under
+`.cache/coordinator/queue-review-v10-001/`. Its exact invocation and inspection
+commands remain in the queue directory's `commands-001.json`,
+`invocation-001.json` and `inspection-command-001.json`.
 
 ## Remaining gates
 
@@ -184,11 +271,7 @@ Representation, injection, gradients, descriptors and learned methods remain
 gated on usable task evidence. Future learned-cost comparisons require tuned
 efficient replay with a justified quality and numerical policy.
 
-A focused read-only review identified a bounded known-token queue as an
-eligible feasibility investigation under Plan 005. It would submit the existing
-single-token graph on ordered known replay inputs and retain every finite-logit
-flag before a blocking decision. It needs explicit attempted, physically
-completed, valid-prefix and unknown-work receipts, complete owned buffer
-accounting and safe drain/reset behavior. No queued implementation or model
-run is established by this review. Exact prototype construction and scalar
-failure controls come before any separate release.
+The bounded queue passed its declared feasibility coverage and cleanup. Its
+measured costs provide no execution resource case. A different execution
+mechanism or numerical policy requires its own concrete review, source binding,
+resource case and separate release before further model execution.

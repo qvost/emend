@@ -13,7 +13,7 @@ The coordinator reviews evidence, integrates separate contributions and pushes v
 | Backend | Pinned model loading and complete state ownership | Real short forward pass, state inventory, independent cache copies and continuation checks | Reviewed, integrated and bounded CUDA checks passed |
 | Replay | One complete replay-only study | Answers, accepted revisions, failures, partial costs, skipped events and teardown evidence | Real CUDA smoke passed operational checks; timer and grouped-error cleanup checks pass |
 | Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Original attempt reached the resource deadline; partial evidence retained, task quality unresolved |
-| Execution recovery | Exact token execution under the unchanged assay limits | Eager/graph equality, private workspace ownership, complete costs and refreshed source evidence | [Both long parity attempts stopped at their deadlines](../docs/execution-recovery.md); complete CUDA gates and assay resource case remain unresolved |
+| Execution recovery | Exact token execution under the unchanged assay limits | Eager/graph equality, private workspace ownership, complete costs and refreshed source evidence | [Long parity remains failed and the queue probe supplies no resource case](../docs/execution-recovery.md); complete CUDA gates and assay fit remain unresolved |
 | Representation | Oracle correction capacity and usable gradients | Recurrent and convolution corrections, query fidelity and measured resource use | Pending usable task ability and a reviewed resource decision |
 | Learned comparison | Factual descriptors and joint, additive and pooled repairs | Matched observations and budgets, tuned replay comparison, complete workload costs | Pending representation and resource evidence |
 | Closeout | Reproducible commands and supported research conclusions | Improvement review, prose review, clean checks and remote milestone commits | Continuous |
@@ -89,6 +89,17 @@ still projects 2,549.85 seconds for assay replay alone, beyond the unchanged
 Preflight, replay prerequisites and task gates remain closed. The coordinator
 retains the failed evidence and a focused known-token queue feasibility proposal
 under Plan 005. That proposal has no implementation or model-execution result.
+
+Coordinator v10 reviewed the queue construction and resolved independent reader
+and failure-retention findings before a separate one-attempt release. The probe
+and its single scalar inspection exited zero. All 15 comparisons were exact,
+all ten answers reached 128 tokens, and all 23,808 inputs reconciled. Scope,
+graph, buffer, pool, model and process closure passed. Independent audit checked
+425 identities and preserved all prior failures. The queued long-replay median
+was 8.869452 seconds, and the complete planning components project 3,473.864
+seconds before unmeasured costs. The queue supplies no assay resource case.
+Full parity, refreshed prerequisites and quality-dependent gates remain closed.
+The coordinator retains the [evidence and claim limits](../docs/execution-recovery.md).
 
 ## Findings considered and rejected
 
