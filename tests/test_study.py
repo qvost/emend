@@ -179,6 +179,20 @@ class Scope:
             self.attempted,
             self.exact,
             None if self.exact else "unknown partial completion",
+            live_workspace_bytes=0,
+            live_graphs=0,
+            graph_intermediate_bytes=0,
+            graph_intermediate_accounting="Scalar eager test has no graph allocations",
+            logical_input_tokens=self.inputs,
+            logical_attempted_input_tokens=self.attempted,
+            preparation_input_tokens=0,
+            preparation_attempted_input_tokens=0,
+            preparation_wall_ns=0,
+            preparation_reset_wall_ns=0,
+            preparation_events=(),
+            workspace_imports=0,
+            workspace_exports=0,
+            execution_policy="eager-fixed-token-step-v1",
         )
 
 
@@ -1266,3 +1280,169 @@ def test_parent_deadline_checks_operation_boundaries_and_never_block_cleanup(
     assert all(state.released for state in weights.scopes[0].states)
     assert not weights.closed
     weights.close()
+
+
+def test_preparation_persistence_copy_and_aggregate_cap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: SealedSource
+) -> None:
+    original = Scope.ledger
+    events: tuple[dict[str, object], ...] = tuple(
+        {
+            "stage": stage,
+            "input_tokens": 0 if stage == "capture-recording" else 1,
+            "status": "completed",
+            "wall_ns": 1,
+        }
+        for stage in (
+            "warmup-1",
+            "warmup-2",
+            "warmup-3",
+            "capture-recording",
+            "capture-validation",
+        )
+    )
+
+    def ledger(scope: Scope) -> s._Memory:
+        memory = original(scope)
+        prepared = bool(scope.calls["replay"])
+        workspace = prepared and not scope.closed
+        return replace(
+            memory,
+            live_state_bytes=memory.live_state_bytes + (100 if workspace else 0),
+            peak_owned_bytes=memory.peak_owned_bytes + (100 if prepared else 0),
+            input_tokens=memory.input_tokens + (4 if prepared else 0),
+            attempted_input_tokens=memory.attempted_input_tokens
+            + (4 if prepared else 0),
+            preparation_input_tokens=4 if prepared else 0,
+            preparation_attempted_input_tokens=4 if prepared else 0,
+            preparation_wall_ns=12 if prepared else 0,
+            preparation_reset_wall_ns=7 if prepared else 0,
+            preparation_events=events if prepared else (),
+            live_workspace_bytes=100 if workspace else 0,
+            live_graphs=int(workspace),
+            graph_intermediate_bytes=None,
+            workspace_imports=0 if scope.closed else 2,
+            workspace_exports=0 if scope.closed else 1,
+            execution_policy="private-scope-token-graph-v1",
+        )
+
+    monkeypatch.setattr(Scope, "ledger", ledger)
+    weights = Weights(source)
+    report = run(monkeypatch, tmp_path, source, Workload(()), weights)
+    treatment = report.treatments[0]
+    assert treatment.workload_cost.input_tokens == 10
+    memory = treatment.workload_cost.memory
+    assert memory is not None
+    assert memory.logical_input_tokens == 6 and memory.preparation_input_tokens == 4
+    assert memory.preparation_wall_ns == 12 and memory.preparation_reset_wall_ns == 7
+    assert memory.graph_intermediate_bytes is None
+    assert memory.workspace_imports == 2 and memory.workspace_exports == 1
+    assert memory.preparation_events == events
+    assert all(
+        a is not b for a, b in zip(memory.preparation_events, events, strict=True)
+    )
+    closed = treatment.teardown_cost.memory
+    assert closed is not None and closed.live_workspace_bytes == closed.live_graphs == 0
+    assert closed.workspace_imports == closed.workspace_exports == 0
+    assert treatment.workload_plus_teardown.input_tokens == 10
+    stored = json.loads((report.artifacts.parent / "report.json").read_bytes())
+    assert stored["treatments"][0]["workload_cost"]["memory"] == s._scalar(memory)
+    events[0]["status"] = "attempted"
+    assert memory.preparation_events[0]["status"] == "completed"
+    events[0]["status"] = "completed"
+
+    plan = plan_for(tmp_path, source)
+    plan = replace(
+        plan,
+        output=tmp_path / "artifacts" / "preparation-cap",
+        resources=replace(plan.resources, max_total_consumed_tokens=8),
+    )
+    limited = run(monkeypatch, tmp_path, source, Workload(()), plan=plan)
+    assert limited.primary_error is not None and limited.primary_error.kind == "budget"
+    assert limited.treatments[0].teardown_complete
+    assert limited.treatments[0].teardown_cost.memory.attempted_input_tokens == 10
+
+
+@pytest.mark.parametrize("reset_failure", [False, True])
+def test_partial_preparation_failure_retains_counts_and_events(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source: SealedSource,
+    reset_failure: bool,
+) -> None:
+    original_replay, original_ledger = Scope.replay, Scope.ledger
+
+    def replay(scope: Scope, tokens: Sequence[int]) -> State:
+        original_replay(scope, tokens)
+        scope.exact = False
+        raise Fault("device")
+
+    def ledger(scope: Scope) -> s._Memory:
+        memory = original_ledger(scope)
+        if not scope.calls["replay"]:
+            return memory
+        completed = 2 if reset_failure else 1
+        return replace(
+            memory,
+            input_tokens=memory.input_tokens + completed,
+            attempted_input_tokens=memory.attempted_input_tokens + 2,
+            preparation_input_tokens=completed,
+            preparation_attempted_input_tokens=2,
+            preparation_wall_ns=5,
+            preparation_reset_wall_ns=3,
+            preparation_events=(
+                {
+                    "stage": "warmup-1",
+                    "input_tokens": 1,
+                    "status": "completed",
+                    "wall_ns": 1,
+                },
+                {
+                    "stage": "warmup-2",
+                    "input_tokens": 1,
+                    "status": "completed" if reset_failure else "attempted",
+                    "wall_ns": 1,
+                },
+            ),
+            execution_policy="private-scope-token-graph-v1",
+        )
+
+    monkeypatch.setattr(Scope, "replay", replay)
+    monkeypatch.setattr(Scope, "ledger", ledger)
+    weights = Weights(source)
+    report = run(monkeypatch, tmp_path, source, Workload(()), weights, methods=2)
+    first, second = report.treatments
+    assert first.setup_status == "failed" and first.teardown_complete
+    assert second.status == "skipped" and weights.closed
+    memory = first.teardown_cost.memory
+    assert memory is not None and not memory.token_counts_exact
+    assert memory.preparation_attempted_input_tokens == 2
+    assert memory.preparation_input_tokens == (2 if reset_failure else 1)
+    assert (
+        memory.input_tokens
+        == memory.logical_input_tokens + memory.preparation_input_tokens
+    )
+    assert (memory.input_tokens == memory.attempted_input_tokens) is reset_failure
+    stored = json.loads((report.artifacts.parent / "report.json").read_bytes())
+    assert stored["treatments"][0]["teardown_cost"]["memory"] == s._scalar(memory)
+
+
+@pytest.mark.parametrize("field", ["live_workspace_bytes", "live_graphs"])
+def test_closed_scope_graph_ownership_stops_next_treatment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: SealedSource, field: str
+) -> None:
+    original = Scope.ledger
+
+    def ledger(scope: Scope) -> s._Memory:
+        memory = original(scope)
+        return replace(memory, **{field: 1}) if scope.closed else memory
+
+    monkeypatch.setattr(Scope, "ledger", ledger)
+    weights = Weights(source)
+    report = run(monkeypatch, tmp_path, source, Workload(()), weights, methods=2)
+    first, second = report.treatments
+    assert first.primary_error is not None and first.primary_error.kind == "ownership"
+    assert not first.teardown_complete and second.status == "skipped"
+    assert first.teardown_cost.memory.live_states == 0
+    assert getattr(first.teardown_cost.memory, field) == 1
+    assert len(weights.scopes) == 1 and weights.closed

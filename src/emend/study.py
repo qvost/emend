@@ -252,6 +252,34 @@ class _Ledger(Protocol):
     def token_counts_exact(self) -> bool: ...
     @property
     def partial_reason(self) -> str | None: ...
+    @property
+    def live_workspace_bytes(self) -> int: ...
+    @property
+    def live_graphs(self) -> int: ...
+    @property
+    def graph_intermediate_bytes(self) -> int | None: ...
+    @property
+    def graph_intermediate_accounting(self) -> str: ...
+    @property
+    def logical_input_tokens(self) -> int: ...
+    @property
+    def logical_attempted_input_tokens(self) -> int: ...
+    @property
+    def preparation_input_tokens(self) -> int: ...
+    @property
+    def preparation_attempted_input_tokens(self) -> int: ...
+    @property
+    def preparation_wall_ns(self) -> int: ...
+    @property
+    def preparation_reset_wall_ns(self) -> int: ...
+    @property
+    def preparation_events(self) -> tuple[dict[str, object], ...]: ...
+    @property
+    def workspace_imports(self) -> int: ...
+    @property
+    def workspace_exports(self) -> int: ...
+    @property
+    def execution_policy(self) -> str: ...
 
 
 class _StateBackend(Protocol):
@@ -292,6 +320,20 @@ class _Memory:
     attempted_input_tokens: int
     token_counts_exact: bool
     partial_reason: str | None
+    live_workspace_bytes: int
+    live_graphs: int
+    graph_intermediate_bytes: int | None
+    graph_intermediate_accounting: str
+    logical_input_tokens: int
+    logical_attempted_input_tokens: int
+    preparation_input_tokens: int
+    preparation_attempted_input_tokens: int
+    preparation_wall_ns: int
+    preparation_reset_wall_ns: int
+    preparation_events: tuple[dict[str, object], ...]
+    workspace_imports: int
+    workspace_exports: int
+    execution_policy: str
 
 
 def _memory(backend: _StateBackend) -> _Memory:
@@ -313,6 +355,20 @@ def _memory(backend: _StateBackend) -> _Memory:
         "backend reports incomplete token accounting"
         if ledger.partial_reason
         else None,
+        ledger.live_workspace_bytes,
+        ledger.live_graphs,
+        ledger.graph_intermediate_bytes,
+        ledger.graph_intermediate_accounting,
+        ledger.logical_input_tokens,
+        ledger.logical_attempted_input_tokens,
+        ledger.preparation_input_tokens,
+        ledger.preparation_attempted_input_tokens,
+        ledger.preparation_wall_ns,
+        ledger.preparation_reset_wall_ns,
+        tuple(dict(event) for event in ledger.preparation_events),
+        ledger.workspace_imports,
+        ledger.workspace_exports,
+        ledger.execution_policy,
     )
 
 
@@ -1133,6 +1189,8 @@ class _TreatmentRuntime:
                     memory.live_states
                     or memory.live_state_bytes
                     or memory.live_readout_bytes
+                    or memory.live_workspace_bytes
+                    or memory.live_graphs
                 ):
                     raise _Failure(
                         "ownership", "live treatment allocations remain after close"

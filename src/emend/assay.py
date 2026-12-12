@@ -1123,16 +1123,165 @@ def _validate_bound_provenance(
         )
 
 
-def _validate_zero_ledger(value: object) -> None:
+_GRAPH_POLICY = "private-scope-token-graph-v1"
+_LEDGER_EXTENSION = (
+    "live_workspace_bytes",
+    "live_graphs",
+    "graph_intermediate_bytes",
+    "graph_intermediate_accounting",
+    "logical_input_tokens",
+    "logical_attempted_input_tokens",
+    "preparation_input_tokens",
+    "preparation_attempted_input_tokens",
+    "preparation_wall_ns",
+    "preparation_reset_wall_ns",
+    "preparation_events",
+    "workspace_imports",
+    "workspace_exports",
+    "execution_policy",
+)
+
+
+def _validate_memory(value: object, *, require_graph: bool = False) -> None:
+    """Accept old observations only when the entire graph extension is absent."""
     ledger = _object(value)
-    if (
-        any(
-            _int(ledger[name])
-            for name in ("live_states", "live_state_bytes", "live_readout_bytes")
-        )
-        or ledger["token_counts_exact"] is not True
-        or _int(ledger["attempted_input_tokens"]) < _int(ledger["input_tokens"])
+    completed = _int(ledger["input_tokens"])
+    attempted = _int(ledger["attempted_input_tokens"])
+    exact = _boolean(ledger["token_counts_exact"])
+    for name in ("live_states", "live_state_bytes", "live_readout_bytes"):
+        _int(ledger[name])
+    for name in (
+        "peak_owned_bytes",
+        "shared_weight_bytes",
+        "emitted_tokens",
     ):
+        if name in ledger:
+            _int(ledger[name])
+    for name in (
+        "cuda_allocated_bytes",
+        "cuda_reserved_bytes",
+        "cuda_peak_allocated_bytes",
+        "cuda_peak_reserved_bytes",
+    ):
+        if name in ledger and ledger[name] is not None:
+            _int(ledger[name])
+    if completed > attempted or (exact and completed != attempted):
+        raise AssayAdmissionError("memory token accounting is inconsistent")
+    if "partial_reason" in ledger:
+        reason = _nullable_text(ledger["partial_reason"])
+        if exact and reason is not None:
+            raise AssayAdmissionError(
+                "exact memory accounting retains a partial reason"
+            )
+    present = ledger.keys() & set(_LEDGER_EXTENSION)
+    if not present and not require_graph:
+        return
+    if present != set(_LEDGER_EXTENSION):
+        raise AssayAdmissionError("memory graph accounting extension is incomplete")
+    if ledger["execution_policy"] not in (
+        _GRAPH_POLICY,
+        "eager-fixed-token-step-v1",
+        "whole-or-segmented-fla-diagnostic-v1",
+    ):
+        raise AssayAdmissionError("unsupported memory execution policy")
+    _text(ledger["graph_intermediate_accounting"])
+    if ledger["graph_intermediate_bytes"] is not None:
+        _int(ledger["graph_intermediate_bytes"])
+    for name in (
+        "live_workspace_bytes",
+        "live_graphs",
+        "workspace_imports",
+        "workspace_exports",
+    ):
+        _int(ledger[name])
+    logical = _int(ledger["logical_input_tokens"])
+    logical_attempted = _int(ledger["logical_attempted_input_tokens"])
+    preparation = _int(ledger["preparation_input_tokens"])
+    preparation_attempted = _int(ledger["preparation_attempted_input_tokens"])
+    if (
+        logical + preparation != completed
+        or logical_attempted + preparation_attempted != attempted
+        or logical > logical_attempted
+        or preparation > preparation_attempted
+        or (
+            exact
+            and (logical != logical_attempted or preparation != preparation_attempted)
+        )
+    ):
+        raise AssayAdmissionError("logical and preparation token accounting differs")
+    wall = _int(ledger["preparation_wall_ns"])
+    reset = _int(ledger["preparation_reset_wall_ns"])
+    events = tuple(map(_object, _array(ledger["preparation_events"])))
+    stages = (
+        "warmup-1",
+        "warmup-2",
+        "warmup-3",
+        "capture-recording",
+        "capture-validation",
+    )
+    if tuple(event["stage"] for event in events) != stages[: len(events)]:
+        raise AssayAdmissionError("preparation events are not an ordered prefix")
+    event_attempted = event_completed = event_wall = 0
+    for index, event in enumerate(events):
+        inputs = _int(event["input_tokens"])
+        if (
+            inputs != (0 if event["stage"] == "capture-recording" else 1)
+            or event["status"] not in ("attempted", "completed")
+            or (event["status"] == "attempted" and (exact or index != len(events) - 1))
+        ):
+            raise AssayAdmissionError("invalid preparation event accounting")
+        event_attempted += inputs
+        if event["status"] == "completed":
+            event_completed += inputs
+        event_wall += _int(event["wall_ns"])
+    if (event_attempted, event_completed) != (preparation_attempted, preparation):
+        raise AssayAdmissionError("preparation events and token counts differ")
+    # Event windows and reset windows are disjoint subsets of preparation time.
+    if event_wall + reset > wall:
+        raise AssayAdmissionError("preparation durations exceed their whole window")
+
+
+def _validate_memory_snapshots(value: object, *, require_graph: bool = False) -> None:
+    """Validate every retained snapshot, including failed and combined windows."""
+    if isinstance(value, dict):
+        item = _object(value)
+        for name, child in item.items():
+            if name == "memory" or name.endswith("_ledger"):
+                if child is not None:
+                    _validate_memory(child, require_graph=require_graph)
+            else:
+                _validate_memory_snapshots(child, require_graph=require_graph)
+        if item.get("teardown_complete") is True:
+            for name in ("teardown_cost", "workload_plus_teardown"):
+                if name in item:
+                    memory = _object(item[name])["memory"]
+                    if memory is not None and _live_allocations(_object(memory)):
+                        raise AssayAdmissionError(
+                            "completed scope retains owned allocations"
+                        )
+    elif isinstance(value, list):
+        for child in _array(value):
+            _validate_memory_snapshots(child, require_graph=require_graph)
+
+
+def _live_allocations(ledger: dict[str, object]) -> bool:
+    return any(
+        _int(ledger[name])
+        for name in (
+            "live_states",
+            "live_state_bytes",
+            "live_readout_bytes",
+            "live_workspace_bytes",
+            "live_graphs",
+        )
+        if name in ledger
+    )
+
+
+def _validate_zero_ledger(value: object, *, require_graph: bool = False) -> None:
+    _validate_memory(value, require_graph=require_graph)
+    ledger = _object(value)
+    if _live_allocations(ledger) or ledger["token_counts_exact"] is not True:
         raise AssayAdmissionError(
             "prerequisite cleanup or token accounting is incomplete"
         )
@@ -1222,7 +1371,17 @@ def _validate_prerequisites(paths: dict[str, Path], execution: ExecutionPin) -> 
         _validate_bound_provenance(
             _object(report["provenance"]), paths, execution, current_converter=current
         )
-        _validate_zero_ledger(report["teardown_scope_ledger"])
+        require_graph = (
+            _object(report["provenance"]).get("execution_policy") == _GRAPH_POLICY
+        )
+        _validate_memory_snapshots(report, require_graph=require_graph)
+        _validate_zero_ledger(
+            report["teardown_scope_ledger"], require_graph=require_graph
+        )
+        if "canonical_teardown_ledger" in report:
+            _validate_zero_ledger(
+                report["canonical_teardown_ledger"], require_graph=require_graph
+            )
         if (
             _study._encode(report["fixed_reference_thresholds"])
             != _study._encode(tolerances["source_reference_bounds"])
@@ -1336,6 +1495,11 @@ def _validate_prerequisites(paths: dict[str, Path], execution: ExecutionPin) -> 
     _validate_bound_provenance(
         _object(attestation["backend_provenance"]), paths, execution
     )
+    require_graph = (
+        _object(attestation["backend_provenance"]).get("execution_policy")
+        == _GRAPH_POLICY
+    )
+    _validate_memory_snapshots(study, require_graph=require_graph)
     for entry in map(_object, _array(_object(preflight["study_index"])["files"])):
         payload = _study._encode(reports[_text(entry["path"])])
         if (
@@ -1377,7 +1541,9 @@ def _validate_prerequisites(paths: dict[str, Path], execution: ExecutionPin) -> 
             raise AssayAdmissionError(
                 "integrated replay preflight contains failed treatment rows"
             )
-        _validate_zero_ledger(_object(treatment["teardown_cost"])["memory"])
+        _validate_zero_ledger(
+            _object(treatment["teardown_cost"])["memory"], require_graph=require_graph
+        )
 
 
 class _Encoding(Protocol):
@@ -2069,15 +2235,13 @@ def _retained_integrity_checks(
         violations.append("all scheduled scopes and teardown must complete")
     for result in split_schedules:
         treatment = _object(result["treatment"])
+        _validate_memory_snapshots(treatment)
         memory = _object(treatment["teardown_cost"])["memory"]
         if treatment["status"] != "complete":
             continue
         if (
             memory is None
-            or any(
-                _int(_object(memory)[name])
-                for name in ("live_states", "live_state_bytes", "live_readout_bytes")
-            )
+            or _live_allocations(_object(memory))
             or _object(memory)["token_counts_exact"] is not True
         ):
             violations.append("treatment allocation or token ledger is incomplete")
@@ -2660,7 +2824,11 @@ def _nullable_text(value: object) -> str | None:
 
 
 def _known_token_counts(treatment: dict[str, object]) -> tuple[int, int, int]:
-    costs = [_object(treatment[name]) for name in ("workload_cost", "teardown_cost")]
+    _validate_memory_snapshots(treatment)
+    costs = [
+        _object(treatment[name])
+        for name in ("workload_cost", "teardown_cost", "workload_plus_teardown")
+    ]
     attempts = [
         *_array(treatment["setup_attempts"]),
         *_array(treatment["teardown_attempts"]),
@@ -2824,6 +2992,7 @@ def inspect_report(path: Path) -> dict[str, object]:
             raise AssayAdmissionError("missing scheduled scopes")
         events = 0
         attempted = completed = emitted = 0
+        counts_exact = True
         opened_evaluation = False
         attestation_hash = (
             hashlib.sha256(files["shared-attestation"].read_bytes()).hexdigest()
@@ -2846,6 +3015,12 @@ def inspect_report(path: Path) -> dict[str, object]:
                 raise AssayAdmissionError(
                     "shared attestation differs from execution pins"
                 )
+        require_graph = (
+            attestation_hash is not None
+            and _object(attestation["backend_provenance"]).get("execution_policy")
+            == _GRAPH_POLICY
+        )
+        _validate_memory_snapshots(report, require_graph=require_graph)
         for result, (context, schedule) in zip(raw_schedules, expected, strict=True):
             if (result["context_id"], result["split"], result["schedule"]) != (
                 context.fixture.id,
@@ -2866,19 +3041,15 @@ def inspect_report(path: Path) -> dict[str, object]:
                 attempted += known[0]
                 completed += known[1]
                 emitted += known[2]
+                if treatment["status"] != "skipped":
+                    counts_exact = False
             if memory is not None:
                 ledger = _object(memory)
                 attempted += _int(ledger["attempted_input_tokens"])
                 completed += _int(ledger["input_tokens"])
                 emitted += _int(ledger["emitted_tokens"])
-                if treatment["teardown_complete"] and any(
-                    _int(ledger[name])
-                    for name in (
-                        "live_states",
-                        "live_state_bytes",
-                        "live_readout_bytes",
-                    )
-                ):
+                counts_exact = counts_exact and _boolean(ledger["token_counts_exact"])
+                if treatment["teardown_complete"] and _live_allocations(ledger):
                     raise AssayAdmissionError(
                         "completed scope retains owned allocations"
                     )
@@ -2889,6 +3060,7 @@ def inspect_report(path: Path) -> dict[str, object]:
                 ) not in {entry.path for entry in entries}:
                     raise AssayAdmissionError("child evidence is not indexed")
                 child = _object(_read_json(child_index.parent / "report.json"))
+                _validate_memory_snapshots(child, require_graph=require_graph)
                 if (
                     child["startup_attempts"] != []
                     or child["shared_teardown_attempts"] != []
@@ -2987,10 +3159,17 @@ def inspect_report(path: Path) -> dict[str, object]:
                             raise AssayAdmissionError(
                                 "question evidence differs from child answer"
                             )
+        exact = _boolean(report["token_counts_exact"])
+        if (
+            exact != counts_exact
+            or completed > attempted
+            or (exact and completed != attempted)
+        ):
+            raise AssayAdmissionError("aggregate token accounting is inconsistent")
         if events != 928 or (attempted, completed, emitted) != (
-            report["attempted_input_tokens"],
-            report["completed_input_tokens"],
-            report["emitted_tokens"],
+            _int(report["attempted_input_tokens"]),
+            _int(report["completed_input_tokens"]),
+            _int(report["emitted_tokens"]),
         ):
             raise AssayAdmissionError("event or aggregate token counts differ")
         integrity_all: list[str] = []

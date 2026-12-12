@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -466,6 +467,20 @@ class ScalarScope:
             self.attempted,
             True,
             None,
+            live_workspace_bytes=0,
+            live_graphs=0,
+            graph_intermediate_bytes=0,
+            graph_intermediate_accounting="Scalar eager test has no graph allocations",
+            logical_input_tokens=self.inputs,
+            logical_attempted_input_tokens=self.attempted,
+            preparation_input_tokens=0,
+            preparation_attempted_input_tokens=0,
+            preparation_wall_ns=0,
+            preparation_reset_wall_ns=0,
+            preparation_events=(),
+            workspace_imports=0,
+            workspace_exports=0,
+            execution_policy="eager-fixed-token-step-v1",
         )
 
 
@@ -948,6 +963,495 @@ def rehash_index(path: Path) -> None:
         entry["bytes"] = len(payload)
         entry["sha256"] = hashlib.sha256(payload).hexdigest()
     path.write_bytes(s._encode(index))
+
+
+def preparation_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    weights: ScalarWeights,
+    *,
+    fail_at: str | None = None,
+    reset_failure: bool = False,
+) -> None:
+    """Model preparation bookkeeping only, without tensor or GPU operations."""
+
+    class PreparationScope(ScalarScope):
+        def __init__(self) -> None:
+            super().__init__(weights)
+            self.preparation_events: list[dict[str, object]] = []
+            self.prepared = self.preparation_attempted = 0
+            self.exact = True
+
+        def replay(self, tokens: Sequence[int]) -> ScalarState:
+            state = super().replay(tokens)
+            if self.preparation_events:
+                return state
+            for stage in (
+                "warmup-1",
+                "warmup-2",
+                "warmup-3",
+                "capture-recording",
+                "capture-validation",
+            ):
+                inputs = 0 if stage == "capture-recording" else 1
+                self.preparation_attempted += inputs
+                failed = stage == fail_at
+                self.prepared += inputs if not failed or reset_failure else 0
+                self.preparation_events.append(
+                    {
+                        "stage": stage,
+                        "input_tokens": inputs,
+                        "status": "attempted"
+                        if failed and not reset_failure
+                        else "completed",
+                        "wall_ns": 1,
+                    }
+                )
+                if failed:
+                    self.exact = False
+                    raise ScalarFault("device")
+            return state
+
+        def ledger(self) -> s._Memory:
+            memory = super().ledger()
+            workspace = bool(self.preparation_events) and not self.closed
+            return replace(
+                memory,
+                live_state_bytes=memory.live_state_bytes + (20 if workspace else 0),
+                live_readout_bytes=10 if workspace else 0,
+                peak_owned_bytes=memory.peak_owned_bytes
+                + (30 if self.preparation_events else 0),
+                input_tokens=memory.input_tokens + self.prepared,
+                attempted_input_tokens=memory.attempted_input_tokens
+                + self.preparation_attempted,
+                token_counts_exact=self.exact,
+                partial_reason=None if self.exact else "preparation failed",
+                live_workspace_bytes=30 if workspace else 0,
+                live_graphs=int(len(self.preparation_events) >= 4 and not self.closed),
+                graph_intermediate_bytes=None,
+                graph_intermediate_accounting="Graph intermediates are covered by CUDA allocator allocated/reserved peaks; explicit workspace tensors are also included in owned state/readout bytes.",
+                preparation_input_tokens=self.prepared,
+                preparation_attempted_input_tokens=self.preparation_attempted,
+                preparation_wall_ns=10 if self.preparation_events else 0,
+                preparation_reset_wall_ns=5 if self.preparation_events else 0,
+                preparation_events=tuple(
+                    dict(event) for event in self.preparation_events
+                ),
+                workspace_imports=int(
+                    bool(self.preparation_events) and not self.closed
+                ),
+                workspace_exports=int(
+                    self.exact and bool(self.preparation_events) and not self.closed
+                ),
+                execution_policy=a._GRAPH_POLICY,
+            )
+
+    def scope() -> PreparationScope:
+        assert all(scope.closed for scope in weights.scopes)
+        value = PreparationScope()
+        weights.scopes.append(value)
+        return value
+
+    weights.provenance["execution_policy"] = a._GRAPH_POLICY
+    monkeypatch.setattr(weights, "scope", scope)
+
+
+def rewrite_first_treatment(report: a.AssayReport, payload: dict[str, object]) -> None:
+    """Rehash both copies so inspection must check semantics, not stale hashes."""
+    result = a._object(a._array(payload["schedules"])[0])
+    if result["child_index"] is not None:
+        child_index = Path(a._text(result["child_index"]))
+        child_path = child_index.parent / "report.json"
+        child = a._object(json.loads(child_path.read_bytes()))
+        child["treatments"] = [result["treatment"]]
+        child_path.write_bytes(s._encode(child))
+        rehash_index(child_index)
+    (report.artifacts.parent / "report.json").write_bytes(s._encode(payload))
+    rehash_index(report.artifacts)
+
+
+@pytest.mark.parametrize("reset_failure", [False, True])
+def test_partial_preparation_failure_is_inspectable_and_charged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reset_failure: bool
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    preparation_scope(
+        monkeypatch, weights, fail_at="warmup-2", reset_failure=reset_failure
+    )
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    memory = report.schedules[0].treatment.teardown_cost.memory
+    assert memory is not None and not memory.token_counts_exact
+    assert memory.preparation_input_tokens == (2 if reset_failure else 1)
+    assert memory.preparation_attempted_input_tokens == 2
+    assert (
+        report.completed_input_tokens
+        == memory.logical_input_tokens + memory.preparation_input_tokens
+    )
+    assert report.attempted_input_tokens == memory.logical_attempted_input_tokens + 2
+    assert (
+        report.completed_input_tokens == report.attempted_input_tokens
+    ) is reset_failure
+    assert not report.token_counts_exact and report.status == "failed"
+    assert len(weights.scopes) == weights.closes == 1
+    assert memory.live_workspace_bytes == memory.live_graphs == 0
+    assert memory.workspace_imports == memory.workspace_exports == 0
+    assert a.inspect_report(report.artifacts)["status"] == "failed"
+    payload = a._object(
+        json.loads((report.artifacts.parent / "report.json").read_bytes())
+    )
+    first = a._object(a._array(payload["schedules"])[0])
+    retained = a._object(
+        a._object(a._object(first["treatment"])["teardown_cost"])["memory"]
+    )
+    retained["token_counts_exact"] = True
+    rewrite_first_treatment(report, payload)
+    with pytest.raises(a.AssayAdmissionError):
+        a.inspect_report(report.artifacts)
+
+
+def test_inspection_rejects_hash_valid_graph_accounting_tampering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    preparation_scope(monkeypatch, weights)
+    weights.answer_fault = ScalarFault("device")
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert a.inspect_report(report.artifacts)["status"] == "failed"
+    original = a._object(
+        json.loads((report.artifacts.parent / "report.json").read_bytes())
+    )
+
+    def treatment(payload: dict[str, object]) -> dict[str, object]:
+        return a._object(a._object(a._array(payload["schedules"])[0])["treatment"])
+
+    def memory(
+        payload: dict[str, object], target: str = "teardown_cost"
+    ) -> dict[str, object]:
+        scope = treatment(payload)
+        if target == "setup-attempt":
+            return a._object(
+                a._object(a._object(a._array(scope["setup_attempts"])[-1])["cost"])[
+                    "memory"
+                ]
+            )
+        if target == "event-attempt":
+            event = a._object(a._array(scope["events"])[0])
+            return a._object(
+                a._object(a._object(a._array(event["attempts"])[-1])["cost"])["memory"]
+            )
+        return a._object(a._object(scope[target])["memory"])
+
+    def reject(payload: dict[str, object]) -> None:
+        rewrite_first_treatment(report, payload)
+        with pytest.raises(a.AssayAdmissionError):
+            a.inspect_report(report.artifacts)
+
+    for field in a._LEDGER_EXTENSION:
+        damaged = copy.deepcopy(original)
+        memory(damaged).pop(field)
+        reject(damaged)
+    damaged = copy.deepcopy(original)
+    for field in a._LEDGER_EXTENSION:
+        memory(damaged).pop(field)
+    reject(damaged)
+
+    counters = (
+        "input_tokens",
+        "attempted_input_tokens",
+        "emitted_tokens",
+        "live_workspace_bytes",
+        "live_graphs",
+        "graph_intermediate_bytes",
+        "logical_input_tokens",
+        "logical_attempted_input_tokens",
+        "preparation_input_tokens",
+        "preparation_attempted_input_tokens",
+        "preparation_wall_ns",
+        "preparation_reset_wall_ns",
+        "workspace_imports",
+        "workspace_exports",
+    )
+    for field in counters:
+        for invalid in (True, -1, 0.5):
+            damaged = copy.deepcopy(original)
+            memory(damaged)[field] = invalid
+            reject(damaged)
+
+    for target in (
+        "workload_cost",
+        "workload_plus_teardown",
+        "setup-attempt",
+        "event-attempt",
+    ):
+        damaged = copy.deepcopy(original)
+        memory(damaged, target)["logical_input_tokens"] = 0
+        reject(damaged)
+    for field in ("live_workspace_bytes", "live_graphs"):
+        damaged = copy.deepcopy(original)
+        memory(damaged)[field] = 1
+        reject(damaged)
+        damaged = copy.deepcopy(original)
+        memory(damaged, "workload_plus_teardown")[field] = 1
+        reject(damaged)
+    for field, invalid in (
+        ("logical_input_tokens", 0),
+        ("logical_attempted_input_tokens", 0),
+        ("preparation_input_tokens", 3),
+        ("preparation_attempted_input_tokens", 5),
+        ("input_tokens", 10**9),
+        ("execution_policy", "fixed-token-step-v1"),
+        ("graph_intermediate_accounting", ""),
+        ("preparation_wall_ns", 9),
+        ("preparation_reset_wall_ns", 11),
+    ):
+        damaged = copy.deepcopy(original)
+        memory(damaged)[field] = invalid
+        reject(damaged)
+    for damage in (
+        "order",
+        "duplicate",
+        "extra",
+        "warmup-input",
+        "recording-input",
+        "status",
+        "exact",
+        "duration",
+        "negative-duration",
+        "boolean-input",
+        "counts",
+    ):
+        damaged = copy.deepcopy(original)
+        ledger = memory(damaged)
+        events = a._array(ledger["preparation_events"])
+        if damage == "order":
+            events[0], events[1] = events[1], events[0]
+        elif damage == "duplicate":
+            a._object(events[1])["stage"] = "warmup-1"
+        elif damage == "extra":
+            events.append(copy.deepcopy(events[-1]))
+        elif damage in ("warmup-input", "recording-input", "boolean-input"):
+            a._object(events[3 if damage == "recording-input" else 0])[
+                "input_tokens"
+            ] = (
+                1
+                if damage == "recording-input"
+                else True
+                if damage == "boolean-input"
+                else 0
+            )
+        elif damage in ("status", "exact"):
+            a._object(events[-1])["status"] = (
+                "failed" if damage == "status" else "attempted"
+            )
+        elif damage in ("duration", "negative-duration"):
+            a._object(events[0])["wall_ns"] = 10 if damage == "duration" else -1
+        else:
+            events.pop()
+        reject(damaged)
+    # Missing final snapshots still require validation of fallback evidence.
+    damaged = copy.deepcopy(original)
+    a._object(treatment(damaged)["teardown_cost"])["memory"] = None
+    damaged["token_counts_exact"] = False
+    rewrite_first_treatment(report, damaged)
+    assert a.inspect_report(report.artifacts)["status"] == "failed"
+    memory(damaged, "workload_plus_teardown")["preparation_wall_ns"] = True
+    reject(damaged)
+
+
+def test_historical_memory_extension_can_be_wholly_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    weights.answer_fault = ScalarFault("device")
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    payload = a._object(
+        json.loads((report.artifacts.parent / "report.json").read_bytes())
+    )
+
+    def remove(value: object) -> None:
+        if isinstance(value, dict):
+            item = a._object(value)
+            if "input_tokens" in item and "token_counts_exact" in item:
+                for field in a._LEDGER_EXTENSION:
+                    item.pop(field, None)
+            for child in item.values():
+                remove(child)
+        elif isinstance(value, list):
+            for child in a._array(value):
+                remove(child)
+
+    remove(payload)
+    rewrite_first_treatment(report, payload)
+    assert a.inspect_report(report.artifacts)["status"] == "failed"
+    first = a._object(a._array(payload["schedules"])[0])
+    ledger = a._object(
+        a._object(a._object(first["treatment"])["teardown_cost"])["memory"]
+    )
+    assert not set(a._LEDGER_EXTENSION) & ledger.keys()
+    ledger["live_graphs"] = 0
+    rewrite_first_treatment(report, payload)
+    with pytest.raises(a.AssayAdmissionError, match="extension"):
+        a.inspect_report(report.artifacts)
+
+
+def test_prerequisite_graph_ledgers_reject_hash_valid_tampering(tmp_path: Path) -> None:
+    index, _ = write_evidence(tmp_path)
+    original = (index.parent / "backend-holdout.json").read_bytes()
+    envelope = a._object(json.loads(index.read_bytes()))
+    entry = next(
+        a._object(value)
+        for value in a._array(envelope["artifacts"])
+        if a._object(value)["role"] == "backend-holdout"
+    )
+
+    def write(report: dict[str, object]) -> None:
+        data = s._encode(report)
+        (index.parent / "backend-holdout.json").write_bytes(data)
+        entry.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        index.write_bytes(s._encode(envelope))
+
+    extension: dict[str, object] = {
+        "live_workspace_bytes": 0,
+        "live_graphs": 0,
+        "graph_intermediate_bytes": None,
+        "graph_intermediate_accounting": "Graph intermediates are covered by CUDA allocator allocated/reserved peaks; explicit workspace tensors are also included in owned state/readout bytes.",
+        "logical_input_tokens": 1,
+        "logical_attempted_input_tokens": 1,
+        "preparation_input_tokens": 0,
+        "preparation_attempted_input_tokens": 0,
+        "preparation_wall_ns": 0,
+        "preparation_reset_wall_ns": 0,
+        "preparation_events": [],
+        "workspace_imports": 0,
+        "workspace_exports": 0,
+        "execution_policy": a._GRAPH_POLICY,
+    }
+    for damage in (
+        "workspace",
+        "graphs",
+        "missing",
+        "partial",
+        "attempted",
+        "boolean",
+        "inexact",
+        "canonical-workspace",
+        "first-forward",
+    ):
+        report = a._object(json.loads(original))
+        ledger = a._object(report["teardown_scope_ledger"])
+        ledger.update(copy.deepcopy(extension))
+        a._object(report["provenance"])["execution_policy"] = a._GRAPH_POLICY
+        if damage in ("workspace", "graphs"):
+            ledger[
+                "live_workspace_bytes" if damage == "workspace" else "live_graphs"
+            ] = 1
+        elif damage == "missing":
+            for field in a._LEDGER_EXTENSION:
+                ledger.pop(field)
+        elif damage == "partial":
+            ledger.pop("workspace_exports")
+        elif damage == "attempted":
+            ledger["attempted_input_tokens"] = 2
+        elif damage == "boolean":
+            ledger["logical_input_tokens"] = True
+        elif damage == "inexact":
+            ledger["token_counts_exact"] = False
+        elif damage == "canonical-workspace":
+            report["canonical_teardown_ledger"] = {**ledger, "live_workspace_bytes": 1}
+        else:
+            report["first_forward_ledger"] = {**ledger, "preparation_reset_wall_ns": 1}
+        write(report)
+        with pytest.raises(a.AssayAdmissionError):
+            a.read_execution_evidence(index)
+
+
+def test_preparation_charges_remaining_global_allowance_and_report_growth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    preparation_scope(monkeypatch, weights)
+    weights.wrong = True
+    remaining: list[int] = []
+    original = a._schedule_plan
+
+    def schedule_plan(
+        context: a.PreparedContext,
+        schedule: a.Schedule,
+        evidence: a.ExecutionEvidence,
+        prepared: a.PreparedAssay,
+        output: Path,
+        *,
+        artifact_limit: int,
+        token_limit: int,
+    ) -> s.StudyPlan:
+        remaining.append(token_limit)
+        return original(
+            context,
+            schedule,
+            evidence,
+            prepared,
+            output,
+            artifact_limit=artifact_limit,
+            token_limit=token_limit,
+        )
+
+    monkeypatch.setattr(a, "_schedule_plan", schedule_plan)
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert report.status == "negative" and len(weights.scopes) == 56
+    observed = 0
+    for limit, result in zip(remaining, report.schedules[:56], strict=True):
+        assert limit == 1_024_000 - observed
+        memory = result.treatment.teardown_cost.memory
+        assert memory is not None and memory.preparation_input_tokens == 4
+        assert (
+            memory.logical_attempted_input_tokens + 4 == memory.attempted_input_tokens
+        )
+        observed += memory.attempted_input_tokens
+    assert observed == report.attempted_input_tokens
+    assert a.inspect_report(report.artifacts)["status"] == "negative"
+    index = a._object(json.loads(report.artifacts.read_bytes()))
+    extension_bytes = snapshots = 0
+
+    def measure(value: object) -> None:
+        nonlocal extension_bytes, snapshots
+        if isinstance(value, dict):
+            item = a._object(value)
+            if set(a._LEDGER_EXTENSION) <= item.keys():
+                historical = {
+                    k: v for k, v in item.items() if k not in a._LEDGER_EXTENSION
+                }
+                extension_bytes += len(s._encode(item)) - len(s._encode(historical))
+                snapshots += 1
+            for child in item.values():
+                measure(child)
+        elif isinstance(value, list):
+            for child in a._array(value):
+                measure(child)
+
+    used = report.artifacts.stat().st_size
+    for raw in a._array(index["files"]):
+        entry = a._object(raw)
+        path = report.artifacts.parent / a._text(entry["path"])
+        used += path.stat().st_size
+        measure(json.loads(path.read_bytes()))
+    prepared, evidence = a.read_prepared_assay(manifest)
+    prerequisites = evidence.path.stat().st_size + sum(
+        entry.bytes for entry in evidence.artifacts
+    )
+    # Four times the observed 56-scope output is a conservative 224-scope scalar estimate.
+    projected = 4 * used + prerequisites
+    growth = {
+        "kind": "scalar CPU report sizing; no model or GPU measurement",
+        "opened_scopes": len(weights.scopes),
+        "memory_snapshots": snapshots,
+        "ledger_extension_bytes": extension_bytes,
+        "attempt_bytes": used,
+        "prerequisite_bytes": prerequisites,
+        "projected_224_scope_bytes": projected,
+        "cap_bytes": a.ARTIFACT_CAP,
+        "manifest": prepared.manifest,
+    }
+    (tmp_path / "report-growth.json").write_bytes(s._encode(growth))
+    assert extension_bytes > 0 and projected < a.ARTIFACT_CAP
 
 
 @pytest.mark.parametrize("damage", ["noop", "scope-status", "ledger", "union"])
