@@ -15,7 +15,7 @@ The coordinator reviews evidence, integrates separate contributions and pushes v
 | Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Original attempt reached the resource deadline; partial evidence retained, task quality unresolved |
 | Execution recovery | Exact token execution under the unchanged assay limits | Eager/graph equality, private workspace ownership, complete costs and refreshed source evidence | [Long parity remains failed and the queue probe supplies no resource case](../docs/execution-recovery.md); complete CUDA gates and assay fit remain unresolved |
 | Exact snapshots | Reuse canonical revisions with independent scope storage | Causal demand, complete ownership and physical costs, independent recomputation and unchanged scientific gates | [Plan 006](006-exact-snapshot-reuse.md) scalar construction accepted; [Plan 008](008-cpu-snapshot-tensors.md) CPU copier passed review and 50 focused tests; [Plan 010](010-canonical-replay-origin.md) replay provenance passed review and focused checks; snapshot runtime integration and scientific gates remain pending |
-| Artifact encoding and storage | Preserve exact artifact bytes within explicit stored and decoded limits | Bounded decoding, integrity rejection, complete bounded inventory, no-overwrite publication and retained failure evidence | [Plan 007](007-bounded-artifact-codec.md) codec, [Plan 009](009-bounded-artifact-store.md) private store and [Plan 011](011-read-persisted-artifacts.md) persisted reader passed independent review and focused checks; caller integration remains pending |
+| Artifact encoding and storage | Preserve exact artifact bytes within explicit stored and decoded limits | Bounded decoding, integrity rejection, complete bounded inventory, no-overwrite publication and retained failure evidence | [Plan 007](007-bounded-artifact-codec.md) codec, [Plan 009](009-bounded-artifact-store.md) private store and [Plan 011](011-read-persisted-artifacts.md) persisted reader passed independent review and focused checks; [Plan 012](012-encoded-study-publication.md) caller migration design passed review; implementation remains pending |
 | Representation | Oracle correction capacity and usable gradients | Recurrent and convolution corrections, query fidelity and measured resource use | Pending usable task ability and a reviewed resource decision |
 | Learned comparison | Factual descriptors and joint, additive and pooled repairs | Matched observations and budgets, tuned replay comparison, complete workload costs | Pending representation and resource evidence |
 | Closeout | Reproducible commands and supported research conclusions | Improvement review, prose review, clean checks and remote milestone commits | Continuous |
@@ -167,6 +167,14 @@ tests, with 34 deselected. Strict mypy, Ruff, formatting, AST and whitespace
 checks passed. Writer code and all prior test definitions remain unchanged.
 Study and assay integration, complete failure retention and scientific gates
 remain pending.
+
+Plan 012 specifies encoded study reports, raw bootstrap files and an explicit
+index version, together with legacy reading through the actual assay inspector.
+Its design review corrected lexical-path and inventory-cleanup gaps. The
+rechecked plan has no remaining review blocker. Implementation must retain
+complete in-memory failures and physical file charges. A published index
+alone cannot certify final descriptor closure, and no universal failure-output
+bound or future assay fit is claimed.
 
 ## Findings considered and rejected
 
