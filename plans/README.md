@@ -14,7 +14,7 @@ The coordinator reviews evidence, integrates separate contributions and pushes v
 | Replay | One complete replay-only study | Answers, accepted revisions, failures, partial costs, skipped events and teardown evidence | Real CUDA smoke passed operational checks; timer and grouped-error cleanup checks pass |
 | Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Original attempt reached the resource deadline; partial evidence retained, task quality unresolved |
 | Execution recovery | Exact token execution under the unchanged assay limits | Eager/graph equality, private workspace ownership, complete costs and refreshed source evidence | [Long parity remains failed and the queue probe supplies no resource case](../docs/execution-recovery.md); complete CUDA gates and assay fit remain unresolved |
-| Exact snapshots | Reuse canonical revisions with independent scope storage | Causal demand, complete ownership and physical costs, independent recomputation and unchanged scientific gates | [Plan 014](014-causal-cpu-snapshot-runtime.md) in-memory CPU caller passed independent review, 71 CPU controls, 133 core controls and three focused backend cleanup controls, pushed at `548e7f7`; scientific gates remain pending |
+| Exact snapshots | Reuse canonical revisions with independent scope storage | Causal demand, complete ownership and physical costs, independent recomputation and unchanged scientific gates | [Plan 014](014-causal-cpu-snapshot-runtime.md) CPU caller and [Plan 015](015-cpu-diagnostic-persistence.md) diagnostic persistence passed independent review, pushed at `548e7f7` and `83b2a89`; scientific gates remain pending |
 | Artifact encoding and storage | Preserve exact artifact bytes within explicit stored and decoded limits | Bounded decoding, integrity rejection, complete bounded inventory, no-overwrite publication and retained failure evidence | [Plan 012](012-encoded-study-publication.md) encoded publication and actual legacy/v2 assay reading passed independent review and 511 focused cases, pushed at `2423991`; complete future failure-output fit remains unresolved |
 | Representation | Oracle correction capacity and usable gradients | Recurrent and convolution corrections, query fidelity and measured resource use | Pending usable task ability and a reviewed resource decision |
 | Learned comparison | Factual descriptors and joint, additive and pooled repairs | Matched observations and budgets, tuned replay comparison, complete workload costs | Pending representation and resource evidence |
@@ -217,14 +217,32 @@ complete failure-output bound, whole-assay fit or scientific gate.
 manifest, report and index formats, a standard-library reader and exact local
 reservation from complete formed bytes. It preserves failed runtime shapes and
 excludes model execution, legacy caller changes and scientific admission. Its
-design passed independent review. Implementation is assigned to one isolated
-worker. Implementation acceptance remains pending.
+original worker stopped after the declared typing failure limit and remains
+read-only. Coordinator v17 reproduced and corrected causal request, final
+counter, copy success, exception occurrence and publication receipt defects.
+Fresh independent review approved all three final files. Coordinator checks
+passed 91 core tests, 13 guarded CPU tests, both scoped strict typing checks,
+Ruff, formatting and staged whitespace. One optional pytest cache configuration
+warning remains recorded. The normal push at `83b2a89` matched every reviewed
+file hash. Complete failed partial copies, overlapping allocation diagnostics
+and ordered cleanup occurrences remain readable. Exact local reservation covers
+formed finite payloads only. Automatic runtime publication, full failure-output
+bounds, whole-assay fit and scientific gates remain unresolved.
 
 [Plan 016](016-preflight-study-projection.md) specifies a read-only projection
 from verified ordinary study files to canonical logical prerequisite objects.
 It retains physical index and payload identities separately. Independent design
-review approved the two-file scope. Implementation has not started. This creates
-no fresh prerequisite evidence and changes no scientific gate.
+and implementation review approved both final files. Coordinator v17 checks
+passed 198 focused core tests, strict typing, Ruff, formatting and staged
+whitespace. The normal push at `ea6f04e` matched the reviewed file hashes. This
+creates no fresh prerequisite evidence and changes no scientific gate.
+
+[Plan 017](017-preflight-payload-assembly.md) specifies one read-only ordinary
+preflight payload assembler over verified smoke, fixture and study bytes. It
+preserves statuses and historical pins, bounds canonical output and retains
+physical source receipts separately. Independent design review approved this
+two-file unit. Implementation acceptance remains pending. Full 18-role assembly,
+publication, resource derivation and scientific release remain separate.
 
 ## Findings considered and rejected
 
