@@ -249,14 +249,18 @@ failure remains recorded. This establishes representation and byte links only.
 Full 18-role assembly, publication, resource derivation and scientific release
 remain separate.
 
-[Plan 018](018-cpu-snapshot-recomputation.md) specifies independent synthetic CPU
-recomputation and continuation controls through the existing snapshot path.
-The new writer must depend on token values, order, layer and field, and compare
-misses, imports, branches and continuations against fresh replay without reuse.
-A read-only execution audit recommended this missing reference requirement.
-Independent design review approved the single new optional test module.
-Implementation acceptance, real-model parity, CUDA and scientific gates remain
-pending. Existing production files and test fixtures remain unchanged.
+[Plan 018](018-cpu-snapshot-recomputation.md) adds independent synthetic CPU
+recomputation through the existing snapshot path. The token, order, layer and
+field sensitive writer compares all state fields and the full readout against
+fresh ordinary replay on separate weights, with snapshot reuse disabled.
+Controls cover first misses and later hits for all four revisions, complete
+continuation and answer payloads, signed-zero bits, independent storage,
+interleaved branches, EOS, the 128-token bound, no-ops and failed copies.
+Independent review approved the exact test file. Coordinator checks passed all
+11 cases, strict mypy, Ruff, formatting and complete patch whitespace checks.
+The cache configuration warning and original static failures remain recorded.
+Production files and existing fixtures remain unchanged. Real-model parity,
+CUDA, resource fit and scientific gates remain pending.
 
 [Plan 019](019-snapshot-workspace-storage.md) specifies storage checks before
 snapshot copies and workspace restoration or export. One ownership enumeration
