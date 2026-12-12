@@ -164,6 +164,67 @@ The coordinator released the source freeze after the independent closure
 audit. The queue evidence remains immutable. No queue adoption, retry or
 dependent preflight, replay or assay followed. Full parity remains failed.
 
+## Segmented policy construction
+
+Coordinator v11 reviewed the separate contract and scalar controls at root
+`044d9004185bf82c100bed42209e877ca25dc241`. This package contains no tensor
+adapter, launcher, model command or release. Its reader separates byte-exact
+answers on one parent from bounded comparisons with canonical replay. An
+approximate parent remains outside the canonical assay policy.
+
+All 24 declared scalar acceptance controls and 39 rejection controls passed.
+The independent coordinator audit checked 461 distinct file identities and
+accepted the complete and failed 80-case examples with every scientific gate
+false. All 393 prior files and their 60,612,184 bytes remain unchanged.
+These controls demonstrate reader behavior, not a reconciled model execution.
+
+A separate read-only review found four gaps. The reader accepts tokens after
+EOS and emissions before query completion in failed answers. It cannot retain
+a shared-model close failure after both scopes close safely. The terminal
+fallback repeats the failed inventory scan, so persistent inventory failure
+prevents publication. The coordinator reproduced all four without changing
+the sealed package. Reuse of that reader and publisher is blocked.
+
+The complete metadata example occupies 980,210 bytes. The retained failed
+example contains all 80 cases, 32 ordered 4,096-byte error messages and 128
+partial IDs. It occupies 1,114,375 bytes, exceeding the proposed 1 MiB slot.
+Two revised 1,179,648-byte report slots fit the earlier planning allocation,
+but that allocation does not cover the final retained inventory. Current
+artifacts total 63,985,725 bytes. Adding both revised report slots, two
+524,288-byte logs and a 262,144-byte terminal reserve totals 67,655,741 bytes,
+546,877 bytes above the fixed ceiling. Future segmented execution is blocked
+on actual capacity. No prior example or failed attempt was removed.
+
+Source blockers also remain. The backend returns only the last logit vector.
+Grouped replay needs owned all-position outputs, finite checks at every
+position, truthful physical and logical failure accounting and validation of
+replaced convolution storage. The existing study and assay require canonical
+token steps. The [policy review](../plans/reviews/execution-policy-v11.md)
+records these restrictions. No hybrid implementation or policy adoption follows.
+
+## Exact snapshot investigation
+
+[Plan 006](../plans/006-exact-snapshot-reuse.md) investigates a distinct mechanism
+that reuses previously computed canonical bytes. Each hit must materialize
+independent scope storage from a private context owner. A fixed first-successful
+demand policy would avoid recomputing identical revisions across one context's
+seven schedules. It must report saved and copied storage, physical work and all
+failure costs separately from represented replay inputs.
+
+Independent extraction of the sealed schedules finds 480 semantic replay
+requests. Under complete success, 128 first computations consume 126,752 inputs
+and 352 hits represent 359,502 previously computed inputs. These are scheduled
+counts, not observed lookup outcomes. Failed misses cannot publish snapshots
+or justify later hits. Calibration stopping must leave evaluation unopened.
+Four snapshots would retain 103,022,592 field bytes before readouts and metadata.
+No snapshot implementation, measured time or resource fit exists yet.
+
+The reviewed next unit is compact contract and scalar construction. It must
+preserve every prior file and prove its own report and failure-publication
+capacity. Its reader and publisher must cover the four gaps found above.
+Later tensor implementation, canonical admission and model execution require
+separate reviewed evidence and release.
+
 ## Existing efficient-policy diagnostic
 
 This separate attempt used the existing canonical eager, whole input and fixed
@@ -240,6 +301,10 @@ part of the source repository.
 | `known-token-queue-v1/closeout-001.json` | `674d33a9dd6e89b9af496b688469c95bd9ac62eb524d8074ce531e84eeb1e3bc` |
 | `known-token-queue-v1/cost-observations-001.json` | `d93287c3c1cf1919b023364762c52f18154a61a74193b0b0ebc681173a3e5db9` |
 | `known-token-queue-v1/closure-inventory-001.json` | `8f01c928d93eaecf27638d9cfb9a5c23f00eb3220ee886e7df75b6d939eb710e` |
+| `segmented-replay-policy-v1/binding.json` | `e720d9bc24518cf2f1079d30d806b5b16ac6a5cab6dee480f67543b023092cb1` |
+| `segmented-replay-policy-v1/seal.json` | `ca867a4896ebd73a0abbeb0a4c8b3948f41927c7679bb3c782a231241243693e` |
+| `segmented-replay-policy-v1/closeout.json` | `4ae4a97d66189e1f8948fc32b6efb590260453ac1bfb9cb86a623ae7e49d822e` |
+| `segmented-replay-policy-v1/scalar-checks-002.json` | `039ee7a37e580b7878cb83b740bcc9f86252c17d496683aa4f41e9bef41a3dbf` |
 
 The coordinator audited 328 artifact identities, the component comparisons,
 resource bounds and fresh process absence. The separate scalar audit remains
@@ -252,6 +317,9 @@ The queue construction, final correction and execution audits remain under
 `.cache/coordinator/queue-review-v10-001/`. Its exact invocation and inspection
 commands remain in the queue directory's `commands-001.json`,
 `invocation-001.json` and `inspection-command-001.json`.
+The segmented construction and defect reproductions remain under
+`.cache/coordinator/segmented-review-v11-001/`. The independent snapshot count
+extraction remains under `.cache/coordinator/exact-snapshot-v11-001/`.
 
 ## Remaining gates
 

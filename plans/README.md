@@ -14,6 +14,7 @@ The coordinator reviews evidence, integrates separate contributions and pushes v
 | Replay | One complete replay-only study | Answers, accepted revisions, failures, partial costs, skipped events and teardown evidence | Real CUDA smoke passed operational checks; timer and grouped-error cleanup checks pass |
 | Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Original attempt reached the resource deadline; partial evidence retained, task quality unresolved |
 | Execution recovery | Exact token execution under the unchanged assay limits | Eager/graph equality, private workspace ownership, complete costs and refreshed source evidence | [Long parity remains failed and the queue probe supplies no resource case](../docs/execution-recovery.md); complete CUDA gates and assay fit remain unresolved |
+| Exact snapshots | Reuse canonical revisions with independent scope storage | Causal demand, complete ownership and physical costs, independent recomputation and unchanged scientific gates | [Plan 006](006-exact-snapshot-reuse.md) reviewed for contract and scalar construction only; no tensor implementation or runtime result |
 | Representation | Oracle correction capacity and usable gradients | Recurrent and convolution corrections, query fidelity and measured resource use | Pending usable task ability and a reviewed resource decision |
 | Learned comparison | Factual descriptors and joint, additive and pooled repairs | Matched observations and budgets, tuned replay comparison, complete workload costs | Pending representation and resource evidence |
 | Closeout | Reproducible commands and supported research conclusions | Improvement review, prose review, clean checks and remote milestone commits | Continuous |
@@ -100,6 +101,18 @@ was 8.869452 seconds, and the complete planning components project 3,473.864
 seconds before unmeasured costs. The queue supplies no assay resource case.
 Full parity, refreshed prerequisites and quality-dependent gates remain closed.
 The coordinator retains the [evidence and claim limits](../docs/execution-recovery.md).
+
+Coordinator v11 reviewed the separate segmented contract and its 24 acceptance
+and 39 rejection controls. The independent scalar audit checked 461 distinct
+identities and preserved all 393 prior files. A separate read-only review found
+four reader and publication defects, blocking reuse of those components.
+Current artifacts fit, but retaining them alongside two new reports, logs and
+terminal reserve would exceed the fixed artifact ceiling by 546,877 bytes.
+All-position readout, accounting and canonical admission blockers also remain.
+The [policy review](reviews/execution-policy-v11.md) records those findings and
+the distinct exact snapshot direction. Plan 006 next permits compact contract
+and scalar construction with focused controls for those defects. No scientific
+gate passed.
 
 ## Findings considered and rejected
 
