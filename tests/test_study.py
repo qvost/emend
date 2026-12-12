@@ -790,7 +790,7 @@ def test_report_phase_boundary_ledger_fault_always_cleans(
 
     def begin(backend: object, stage: str) -> tuple[s._Mark, tuple[s._Error, ...]]:
         nonlocal tripped
-        if boundary == "teardown-start" and not tripped:
+        if boundary == "teardown-start" and stage == "teardown" and not tripped:
             tripped = True
             return s._begin(), (s._error(Fault("device"), stage + ".accounting"),)
         return original_begin(backend, stage)
@@ -1043,3 +1043,148 @@ def test_borrowed_publication_failure_cleans_scope_and_leaves_shared_owner(
     assert weights.scopes[0].closed and not weights.closed
     assert all(state.released for state in weights.scopes[0].states)
     weights.close()
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+@pytest.mark.parametrize(
+    "boundary", ["begin-teardown", "ask.answer", "workload", "teardown"]
+)
+def test_timer_helper_fault_preserves_answers_and_all_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source: SealedSource,
+    persistent: bool,
+    boundary: str,
+) -> None:
+    begin, safe_begin, finish = s._begin, s._safe_begin, s._finish
+    armed = False
+    failures = 0
+
+    def fail() -> None:
+        nonlocal failures
+        failures += 1
+        raise Fault(f"timer-{failures}")
+
+    def broken_begin(backend: s._StateBackend | None = None) -> s._Mark:
+        if armed and (persistent or not failures):
+            fail()
+        return begin(backend)
+
+    def boundary_begin(
+        backend: s._StateBackend | None, stage: str
+    ) -> tuple[s._Mark | None, tuple[s._Error, ...]]:
+        nonlocal armed
+        if boundary == "begin-teardown" and stage == "teardown":
+            armed = True
+        return safe_begin(backend, stage)
+
+    def broken_finish(
+        mark: s._Mark,
+        window: str,
+        backend: s._StateBackend | None = None,
+        *,
+        partial: bool = False,
+    ) -> s.RuntimeCost:
+        nonlocal armed
+        if window == boundary:
+            armed = True
+        if boundary != "begin-teardown" and armed and (persistent or not failures):
+            fail()
+        return finish(mark, window, backend, partial=partial)
+
+    monkeypatch.setattr(s, "_begin", broken_begin)
+    monkeypatch.setattr(s, "_safe_begin", boundary_begin)
+    monkeypatch.setattr(s, "_finish", broken_finish)
+    weights = Weights(source)
+    workload = Workload((Ask(source.base, Query("q", (3,), 2)),))
+    report = run(monkeypatch, tmp_path, source, workload, weights, methods=2)
+    treatment = report.treatments[0]
+    assert failures and treatment.primary_error.kind == "timer-1"
+    assert treatment.events[0].answer.tokens == (6, 2)
+    assert treatment.events[0].answer.output_status == "complete"
+    assert report.treatments[1].status == "skipped"
+    assert len(weights.scopes) == 1
+    assert weights.scopes[0].calls["close"] == 1 and weights.scopes[0].closed
+    assert all(state.released for state in weights.scopes[0].states)
+    assert weights.closed and len(report.shared_teardown_attempts) == 1
+    assert report.status == "failed" and report.artifacts.is_file()
+    assert "SECRET_VALUE" not in (report.artifacts.parent / "report.json").read_text()
+    if persistent:
+        assert report.evaluation_overhead.coverage == "unmeasured"
+        assert report.publication_cost.coverage == "unmeasured"
+
+
+def test_wrapped_group_keeps_partial_answer_and_unsafe_leaves(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: SealedSource
+) -> None:
+    grouped = ExceptionGroup("forward and accounting", [Fault("device"), Fault()])
+    wrapped = PartialAnswer()
+    wrapped.__cause__ = grouped
+    weights = Weights(source, ({"answer": wrapped}, {}))
+    workload = Workload((Ask(source.base, Query("q", (3,), 2)),))
+    report = run(monkeypatch, tmp_path, source, workload, weights, methods=2)
+    event = report.treatments[0].events[0]
+    assert event.answer.tokens == (91,) and event.answer.output_status == "partial"
+    assert event.error.kind == "device"
+    assert [error.kind for error in event.cleanup_errors] == ["backend"]
+    assert report.treatments[1].status == "skipped" and len(weights.scopes) == 1
+    assert weights.closed and all(state.released for state in weights.scopes[0].states)
+
+
+@pytest.mark.parametrize("borrowed", [False, True])
+def test_primary_answer_error_precedes_persistent_timer_cleanup_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source: SealedSource,
+    borrowed: bool,
+) -> None:
+    weights = Weights(source, ({"answer": PartialAnswer("device")}, {}))
+    workload = Workload((Ask(source.base, Query("q", (3,), 2)),))
+    plan = plan_for(tmp_path, source, workload)
+    attestation = s._attest(weights, plan.execution)
+    original = s._finish
+    armed = False
+    failures = 0
+
+    def fail_finish(
+        mark: s._Mark,
+        window: str,
+        backend: s._StateBackend | None = None,
+        *,
+        partial: bool = False,
+    ) -> s.RuntimeCost:
+        nonlocal armed, failures
+        armed |= window == "ask.answer"
+        if armed:
+            failures += 1
+            raise Fault(f"timer-{failures}")
+        return original(mark, window, backend, partial=partial)
+
+    monkeypatch.setattr(s, "_finish", fail_finish)
+    if borrowed:
+        report = s._run_study_with_weights(
+            source=source,
+            workload=workload,
+            plan=plan,
+            methods=(FullReplay(), FullReplay()),
+            weights=weights,
+            attestation=attestation,
+        )
+        assert not weights.closed and report.shared_teardown_attempts == ()
+        weights.close()
+    else:
+        report = run(monkeypatch, tmp_path, source, workload, weights, methods=2)
+    event = report.treatments[0].events[0]
+    assert event.error.kind == report.primary_error.kind == "device"
+    assert [error.kind for error in event.cleanup_errors] == [
+        "timer-1",
+        "timer-2",
+        "timer-3",
+        "timer-4",
+    ]
+    assert event.answer.tokens == (91,) and event.answer.output_status == "partial"
+    assert report.treatments[1].status == "skipped"
+    assert weights.closed and weights.scopes[0].closed
+    assert weights.scopes[0].calls["close"] == 1
+    assert all(state.released for state in weights.scopes[0].states)
+    assert report.artifacts.is_file()

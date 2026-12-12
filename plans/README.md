@@ -11,7 +11,7 @@ The coordinator reviews evidence, integrates separate contributions and pushes v
 | Research | Recheck pinned sources and specify the executable replay path | Primary source links, compatibility findings, failure policy and resource limits | Complete, see `research/README.md` |
 | Source | Minimal Python project and exact sealed-source revisions | Focused source tests, reproducible dependency commands | Complete, reviewed and checked in main |
 | Backend | Pinned model loading and complete state ownership | Real short forward pass, state inventory, independent cache copies and continuation checks | Reviewed, integrated and bounded CUDA checks passed |
-| Replay | One complete replay-only study | Answers, accepted revisions, failures, partial costs, skipped events and teardown evidence | Real CUDA smoke passed operational checks; timer-failure cleanup fix remains |
+| Replay | One complete replay-only study | Answers, accepted revisions, failures, partial costs, skipped events and teardown evidence | Real CUDA smoke passed operational checks; timer and grouped-error cleanup checks pass |
 | Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Pure preparation/scoring worker commit ready for review; real execution pending reliable replay |
 | Representation | Oracle correction capacity and usable gradients | Recurrent and convolution corrections, query fidelity and measured resource use | Pending usable task ability |
 | Learned comparison | Factual descriptors and joint, additive and pooled repairs | Matched observations and budgets, tuned replay comparison, complete workload costs | Pending representation and resource evidence |
@@ -56,7 +56,7 @@ The coordinator reviewed backend worker commit `8936bb716dd42c44bf82419ec9b2ae39
 
 The backend worker executed the integrated `examples/replay_smoke.py` on CUDA. Both treatments completed all 16 scheduled questions, repeated outputs agreed, the repeated deletion remained a no-op and closed state/readout storage was zero. The token-reference score was 0/16 with no operational failures. The coordinator checked the retained artifact hashes. This establishes the bounded replay path, while decoded task ability remains unresolved.
 
-The assay worker identified a remaining study cleanup gap after the private extraction. `_safe_begin` calls `_begin` outside its guard before treatment close, and `_safe_finish` retries `_finish` without protecting that fallback. A timer-helper failure can therefore bypass normal treatment cleanup. This requires a scoped fix and one-shot/persistent timer-fault checks before assay acceptance. The existing phase-boundary tests cover ledger failures. They do not establish timer-failure safety.
+The coordinator fixed the assay worker's study cleanup finding. Timer starts and both finish attempts are guarded in operation, treatment, evaluation and publication windows. Missing measurements remain unavailable, and cleanup proceeds after persistent timer faults. The coordinator also reproduced a backend answer wrapper hiding grouped forward and accounting failures. Study classification now retains those ordered leaf errors while preserving partial tokens. All 140 source/study/backend CPU tests pass in the existing model environment, including one-shot and persistent timer faults, partial output, borrowed shared weights and grouped device/OOM faults. These fault tests execute no CUDA kernels and make no new model-quality claim.
 
 ## Findings considered and rejected
 

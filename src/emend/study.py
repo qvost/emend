@@ -197,6 +197,8 @@ def _errors(error: BaseException, stage: str) -> tuple[_Error, ...]:
         return tuple(
             leaf for child in error.exceptions for leaf in _errors(child, stage)
         )
+    if isinstance(error.__cause__, BaseExceptionGroup):
+        return _errors(error.__cause__, stage)
     if isinstance(error, Exception):
         return (_error(error, stage),)
     return (
@@ -744,8 +746,8 @@ class _Recorder:
     def run(
         self, stage: str, operation: Callable[[], _T], *, cleanup: bool = False
     ) -> _T:
-        start = _Mark(time.perf_counter_ns(), time.process_time_ns(), None)
-        errors: list[_Error] = []
+        start, timing_errors = _safe_begin(None, stage)
+        errors = list(timing_errors)
         before: _Memory | None = None
         value: _T | None = None
         try:
@@ -766,17 +768,14 @@ class _Recorder:
                 self.weights.synchronize()
         except BaseException as error:
             errors.extend(_errors(error, stage + ".synchronize"))
-        try:
-            cost = _finish(
-                replace(start, memory=before), stage, self.backend, partial=bool(errors)
-            )
-        except BaseException as error:
-            errors.extend(_errors(error, stage + ".accounting"))
-            cost = replace(
-                _finish(start, stage, partial=True),
-                memory_reason="backend ledger failed; live allocation safety is unknown",
-            )
-        else:
+        cost, failures = _safe_finish(
+            replace(start, memory=before) if start is not None else None,
+            stage,
+            self.backend,
+            partial=bool(errors),
+        )
+        errors.extend(failures)
+        if not failures:
             if not cleanup:
                 try:
                     self._limits(cost.memory)
@@ -871,7 +870,9 @@ class _TreatmentRuntime:
         self.recorder.run("setup.scope", scope)
         backend = self._backend
         assert backend is not None
-        self.workload_mark = _begin(backend)
+        self.workload_mark, failures = _safe_begin(backend, "workload")
+        if failures:
+            raise _StepFailed(failures[0], failures[1:])
 
         def replay() -> None:
             self._original = self._own(
@@ -1295,14 +1296,17 @@ def _run_treatment(
     # A cleanup operation that raised remains an unsafe boundary even when a later
     # scope.close reports zero live storage. No new treatment follows it.
     unsafe_cleanup = bool(close_errors or cleanup or runtime._unsafe)
-    return result, unsafe_cleanup or _unsafe(all_errors)
+    return result, unsafe_cleanup or _unsafe(
+        (*all_errors, *((primary,) if primary is not None else ()))
+    )
 
 
 def _safe_begin(
     backend: _StateBackend | None, stage: str
-) -> tuple[_Mark, tuple[_Error, ...]]:
-    mark = _begin()
+) -> tuple[_Mark | None, tuple[_Error, ...]]:
+    mark: _Mark | None = None
     try:
+        mark = _begin()
         return replace(
             mark, memory=_memory(backend) if backend is not None else None
         ), ()
@@ -1311,15 +1315,27 @@ def _safe_begin(
 
 
 def _safe_finish(
-    mark: _Mark, window: str, backend: _StateBackend | None, *, partial: bool = False
+    mark: _Mark | None,
+    window: str,
+    backend: _StateBackend | None,
+    *,
+    partial: bool = False,
 ) -> tuple[RuntimeCost, tuple[_Error, ...]]:
+    if mark is None:
+        return _unmeasured(window, "measurement start failed"), ()
     try:
         return _finish(mark, window, backend, partial=partial), ()
     except BaseException as error:
-        return replace(
-            _finish(mark, window, partial=True),
-            memory_reason="ledger failed at phase boundary",
-        ), _errors(error, window + ".accounting")
+        failures = _errors(error, window + ".accounting")
+    try:
+        cost = _finish(mark, window, partial=True)
+    except BaseException as error:
+        failures += _errors(error, window + ".accounting")
+        cost = _unmeasured(window, "measurement finish failed")
+    return replace(
+        cost,
+        memory_reason="measurement failed; live allocation safety is unknown",
+    ), failures
 
 
 def _environment() -> dict[str, object]:
@@ -1460,7 +1476,7 @@ def _publish(
     report: StudyReport,
     limit: int,
 ) -> StudyReport:
-    mark = _begin()
+    mark, timing_errors = _safe_begin(None, "publication")
     payloads = {"manifest.json": manifest, "report.json": _encode(report)}
     if provenance is not None:
         payloads["execution.json"] = provenance
@@ -1487,14 +1503,21 @@ def _publish(
         if name != "report.json":
             with (output / name).open("xb") as stream:
                 stream.write(data)
-    cost = _finish(mark, "publication-through-static-artifacts")
+    cost, failures = _safe_finish(mark, "publication-through-static-artifacts", None)
+    timing_errors += failures
     report = replace(
         report,
+        status="failed" if timing_errors else report.status,
+        primary_error=report.primary_error
+        or (timing_errors[0] if timing_errors else None),
+        cleanup_errors=(*report.cleanup_errors, *timing_errors),
         publication_cost=replace(
             cost,
             coverage="partial",
             reason="final report and index writes are self-referential; duration excluded",
-        ),
+        )
+        if cost.coverage != "unmeasured"
+        else cost,
     )
     payloads["report.json"] = _encode(report)
     index = _encode(
@@ -1677,9 +1700,15 @@ def _execute_study(
                     primary = failed.error
                 cleanup += (failed.error, *failed.cleanup_errors)
             shared_close = tuple(recorder.attempts)
-    mark = _begin()
+    mark, timing_errors = _safe_begin(None, "evaluation")
     treatments, questions = _evaluate(tuple(results), plan)
-    evaluation = _finish(mark, "evaluation-after-all-treatment-scopes")
+    evaluation, failures = _safe_finish(
+        mark, "evaluation-after-all-treatment-scopes", None
+    )
+    timing_errors += failures
+    if timing_errors:
+        primary = primary or timing_errors[0]
+        cleanup += timing_errors
     complete = sum(t.status == "complete" for t in treatments)
     failed_count = sum(t.status == "failed" for t in treatments)
     skipped = sum(t.status == "skipped" for t in treatments)

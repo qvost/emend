@@ -6,7 +6,7 @@ import importlib.metadata
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Never
+from typing import TYPE_CHECKING, Literal, Never
 
 import pytest
 
@@ -431,3 +431,53 @@ def test_load_failure_retains_primary_and_any_cleanup_failure(
             FrozenModel.load(tmp_path)
         assert error.value.kind == "oom" and error.value.__cause__ is primary
     assert cleaned == [True]
+
+
+@pytest.mark.parametrize("kind", ["oom", "device"])
+def test_grouped_answer_forward_failure_keeps_partial_ids_and_unsafe_kind(
+    monkeypatch: pytest.MonkeyPatch, kind: Literal["oom", "device"]
+) -> None:
+    from emend import study
+    from emend.backend import AnswerError, BackendError
+
+    weights = StorageWeights()
+    scope = weights.scope()
+    original = scope.replay((1,))
+    before = scope.fingerprint(original)
+    scratch = scope.fork(original)
+    forward = weights._forward
+    calls = 0
+    primary = BackendError("Injected unsafe forward", kind=kind)
+    accounting = RuntimeError("Injected accounting failure")
+
+    def fail_second(cache: Cache, tokens: tuple[int, ...]) -> Tensor:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise primary
+        return forward(cache, tokens)
+
+    peak = scope._record_peak
+
+    def fail_peak() -> None:
+        if calls == 2:
+            raise accounting
+        peak()
+
+    monkeypatch.setattr(weights, "_forward", fail_second)
+    monkeypatch.setattr(scope, "_record_peak", fail_peak)
+    with pytest.raises(AnswerError) as caught:
+        scope.answer(scratch, Query("grouped", (6,), 128))
+    assert caught.value.partial_tokens == (7,)
+    cause = caught.value.__cause__
+    assert isinstance(cause, BaseExceptionGroup)
+    assert cause.exceptions == (primary, accounting)
+    errors = study._errors(caught.value, "ask.answer")
+    assert [error.kind for error in errors] == [kind, "backend"]
+    assert study._unsafe(errors)
+    monkeypatch.undo()
+    scope.release(scratch)
+    assert scope.fingerprint(original) == before
+    scope.close()
+    assert scope.ledger().live_state_bytes == 0
+    weights.close()
