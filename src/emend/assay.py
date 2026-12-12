@@ -690,6 +690,39 @@ class GateDecision:
     policy: Digest
 
 
+_QUALITY_VIOLATIONS = frozenset(
+    {
+        "aggregate task accuracy below 90 percent",
+        "topology task accuracy below 75 percent or missing",
+        "answer-changing task accuracy below 75 percent or missing",
+    }
+)
+
+
+def _quality_only(violations: tuple[str, ...]) -> bool:
+    return bool(violations) and all(
+        violation in _QUALITY_VIOLATIONS for violation in violations
+    )
+
+
+def _gate_status(
+    calibration: GateDecision | None, evaluation: GateDecision | None
+) -> Literal["passed", "negative", "failed"]:
+    if calibration is None:
+        return "failed"
+    if calibration.decision == "stop":
+        return (
+            "negative"
+            if evaluation is None and _quality_only(calibration.violations)
+            else "failed"
+        )
+    if calibration.violations or evaluation is None:
+        return "failed"
+    if evaluation.decision == "stop":
+        return "negative" if _quality_only(evaluation.violations) else "failed"
+    return "failed" if evaluation.violations else "passed"
+
+
 def decide_gate(
     contexts: tuple[PreparedContext, ...],
     rows: tuple[QuestionResult, ...],
@@ -2509,17 +2542,11 @@ def run_assay(*, manifest: Path, output: Path) -> AssayReport:
                 context, schedule, treatment, tokenizer, evidence.execution.eos_id
             )
         )
-    quality_failed = any(decision.decision == "stop" for decision in decisions.values())
-    invalid = any(
-        any("accuracy" not in message for message in decision.violations)
-        for decision in decisions.values()
+    status = (
+        _gate_status(decisions.get("calibration"), decisions.get("evaluation"))
+        if primary is None and not cleanup
+        else "failed"
     )
-    status: Literal["passed", "negative", "failed"] = "failed"
-    if primary is None and not invalid:
-        if quality_failed:
-            status = "negative"
-        elif len(decisions) == 2:
-            status = "passed"
     score_cost = _study._unmeasured("scoring", "no scoring windows")
     if scoring.attempts:
         costs = tuple(attempt.cost for attempt in scoring.attempts)
@@ -2729,6 +2756,8 @@ def inspect_report(path: Path) -> dict[str, object]:
                 "retained attempt and prerequisite bytes exceed the artifact cap"
             )
         report = _object(_read_json(files["assay-report"]))
+        if report["status"] not in ("passed", "negative", "failed"):
+            raise AssayAdmissionError("unsupported assay report status")
         if (
             report["manifest"] != prepared.manifest
             or index["manifest"] != prepared.manifest
@@ -2965,6 +2994,7 @@ def inspect_report(path: Path) -> dict[str, object]:
         ):
             raise AssayAdmissionError("event or aggregate token counts differ")
         integrity_all: list[str] = []
+        decisions: dict[Split, GateDecision] = {}
         for split in ("calibration", "evaluation"):
             raw_decision = report[split]
             if raw_decision is None:
@@ -2990,6 +3020,7 @@ def inspect_report(path: Path) -> dict[str, object]:
             decision = replace(
                 decision, violations=tuple(dict.fromkeys(decision.violations))
             )
+            decisions[split] = decision
             stored = _object(_read_json(files[f"{split}-decision"]))
             if (
                 _study._encode(decision) != _study._encode(raw_decision)
@@ -3010,6 +3041,12 @@ def inspect_report(path: Path) -> dict[str, object]:
             calibration is None or _object(calibration)["decision"] != "continue"
         ):
             raise AssayAdmissionError("evaluation ran after a stopped calibration")
+        if report["status"] != "failed" and report["status"] != _gate_status(
+            decisions.get("calibration"), decisions.get("evaluation")
+        ):
+            raise AssayAdmissionError(
+                "report status differs from recomputed gate decisions"
+            )
         if report["status"] in ("passed", "negative"):
             device = tuple(map(_object, _array(report["shared_device_observations"])))
             if not {
@@ -3066,11 +3103,18 @@ def _check_simplification(prepared: PreparedAssay, prior_report: Path) -> None:
     inspect_report(prior_report)
     prior = _object(_read_json(prior_report.parent / "report.json"))
     original, _ = read_prepared_assay(prior_report.parent / "manifest.json")
+    calibration = (
+        _object(prior["calibration"]) if prior["calibration"] is not None else None
+    )
     if (
         prepared.task_version != 2
         or original.task_version != 1
         or prior["status"] != "negative"
-        or _object(prior["calibration"])["decision"] != "stop"
+        or calibration is None
+        or calibration["decision"] != "stop"
+        or not _quality_only(
+            tuple(_text(value) for value in _array(calibration["violations"]))
+        )
         or prior["evaluation"] is not None
         or any(
             result["split"] == "evaluation"
@@ -3079,7 +3123,7 @@ def _check_simplification(prepared: PreparedAssay, prior_report: Path) -> None:
         )
     ):
         raise AssayAdmissionError(
-            "simplification requires a valid negative first calibration with evaluation unopened"
+            "simplification requires a quality-only negative first calibration with evaluation unopened"
         )
     if (
         prepared.seed != original.seed

@@ -8,6 +8,7 @@ import re
 import runpy
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -16,7 +17,15 @@ import pytest
 
 from emend import assay as a
 from emend import study as s
-from emend.context import Ask, Delete, Digest, RecordId, TokenizationPin
+from emend.context import (
+    Ask,
+    Delete,
+    Digest,
+    Query,
+    RecordId,
+    RevisionId,
+    TokenizationPin,
+)
 
 
 class ToyTokenizer:
@@ -188,8 +197,7 @@ def prerequisite_values(pin: s.ExecutionPin) -> dict[str, object]:
                 **case,
                 "split": split,
                 "canonical_policy": "fixed-token-step-v1",
-                "token_ids": [10 if split == "calibration-recheck" else 11]
-                * case["length"],
+                "token_ids": [10 if split == "calibration-recheck" else 11] * length,
                 "canonical_vs_explicit_token_step_exact": True,
                 "parent_and_other_branch_unchanged": True,
                 "two_branch_storage_proof": {
@@ -204,7 +212,7 @@ def prerequisite_values(pin: s.ExecutionPin) -> dict[str, object]:
                 else [{"canonical_exact": True, "vs_token_step": comparison}],
             }
             for split in ("calibration-recheck", "heldout")
-            for case in cases
+            for case, length in zip(cases, lengths, strict=True)
         ],
     }
     attestation = {
@@ -403,7 +411,7 @@ class ScalarScope:
         assert state.mutable == [0]
         return self.allocate(state.tokens)
 
-    def answer(self, state: ScalarState, query: s.Query) -> tuple[int, ...]:
+    def answer(self, state: ScalarState, query: Query) -> tuple[int, ...]:
         assert state.scope is self and not state.released
         state.mutable[0] += 1
         self.inputs += len(query.tokens)
@@ -560,6 +568,14 @@ def test_lifetime_all_224_scopes_and_persisted_gate(
     assert report.calibration is not None and report.calibration.canonical.correct == 64
     assert report.evaluation is not None and report.evaluation.canonical.correct == 192
     assert a.inspect_report(report.artifacts)["status"] == "passed"
+    report_path = report.artifacts.parent / "report.json"
+    payload = json.loads(report_path.read_bytes())
+    for status in ("negative", "unsupported"):
+        payload["status"] = status
+        report_path.write_bytes(s._encode(payload))
+        rehash_index(report.artifacts)
+        with pytest.raises(a.AssayAdmissionError, match="status"):
+            a.inspect_report(report.artifacts)
 
 
 def test_calibration_negative_keeps_evaluation_unopened_and_simplification(
@@ -583,6 +599,86 @@ def test_calibration_negative_keeps_evaluation_unopened_and_simplification(
         prior_report=report.artifacts,
     )
     assert a.read_prepared_assay(simplified)[0].task_version == 2
+
+
+def test_evaluation_quality_negative_cannot_simplify_or_claim_passed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    real_scope = weights.scope
+
+    def scope() -> ScalarScope:
+        weights.wrong = len(weights.scopes) >= 56
+        return real_scope()
+
+    monkeypatch.setattr(weights, "scope", scope)
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert report.status == "negative" and len(weights.scopes) == 224
+    assert report.calibration is not None and report.calibration.decision == "continue"
+    assert report.evaluation is not None and report.evaluation.decision == "stop"
+    assert not report.integrity_violations
+    assert a.inspect_report(report.artifacts)["status"] == "negative"
+    prepared, _ = a.read_prepared_assay(manifest)
+    with pytest.raises(a.AssayAdmissionError, match="simplification"):
+        a.prepare_assay(
+            snapshot=prepared.snapshot,
+            evidence=prepared.evidence_index,
+            output=tmp_path / "simplified",
+            seed=prepared.seed,
+            task_version=2,
+            prior_report=report.artifacts,
+        )
+    report_path = report.artifacts.parent / "report.json"
+    payload = json.loads(report_path.read_bytes())
+    payload["status"] = "passed"
+    report_path.write_bytes(s._encode(payload))
+    rehash_index(report.artifacts)
+    with pytest.raises(a.AssayAdmissionError, match="status"):
+        a.inspect_report(report.artifacts)
+
+
+def test_integrity_failure_cannot_be_rewritten_as_negative_or_simplified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    weights.wrong = True
+    original = ScalarScope.answer
+
+    def changed(
+        scope: ScalarScope, state: ScalarState, query: Query
+    ) -> tuple[int, ...]:
+        output = original(scope, state, query)
+        if len(weights.scopes) == 5:
+            return ToyTokenizer().encode("other") + (2,)
+        return output
+
+    monkeypatch.setattr(ScalarScope, "answer", changed)
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert report.status == "failed" and len(weights.scopes) == 56
+    assert report.primary_error is None and not report.cleanup_errors
+    assert report.integrity_violations == (
+        "order or repeat greedy output differs from canonical output",
+    )
+    assert report.evaluation is None
+    assert a.inspect_report(report.artifacts)["status"] == "failed"
+    report_path = report.artifacts.parent / "report.json"
+    payload = json.loads(report_path.read_bytes())
+    payload["status"] = "negative"
+    report_path.write_bytes(s._encode(payload))
+    rehash_index(report.artifacts)
+    with pytest.raises(a.AssayAdmissionError, match="status"):
+        a.inspect_report(report.artifacts)
+    prepared, _ = a.read_prepared_assay(manifest)
+    with pytest.raises(a.AssayAdmissionError):
+        a.prepare_assay(
+            snapshot=prepared.snapshot,
+            evidence=prepared.evidence_index,
+            output=tmp_path / "simplified",
+            seed=prepared.seed,
+            task_version=2,
+            prior_report=report.artifacts,
+        )
+    assert not (tmp_path / "simplified").exists()
 
 
 @pytest.mark.parametrize(
@@ -798,12 +894,10 @@ def test_deadline_after_complete_answer_retains_output_and_closes(
 ) -> None:
     manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
     now = [0.0]
-    monkeypatch.setattr(a.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
     original = ScalarScope.answer
 
-    def expire(
-        scope: ScalarScope, state: ScalarState, query: s.Query
-    ) -> tuple[int, ...]:
+    def expire(scope: ScalarScope, state: ScalarState, query: Query) -> tuple[int, ...]:
         output = original(scope, state, query)
         now[0] = a.DEADLINE_SECONDS + 1
         return output
@@ -1191,7 +1285,7 @@ def test_token_simplification_keeps_semantics(
 def test_score_ascii_exact(text: str, correct: bool) -> None:
     tok = ToyTokenizer()
     reference = s.ReferenceAnswer(
-        s.RevisionId("a" * 64), "q", tok.encode("amber"), "amber"
+        RevisionId("a" * 64), "q", tok.encode("amber"), "amber"
     )
     score = a.score_answer(
         raw_ids=tok.encode(text) + (2,), reference=reference, tokenizer=tok, eos_id=2
@@ -1207,7 +1301,7 @@ def test_score_token_alias_partial_failure_and_special_tokens() -> None:
             return " amber " if tokens == (400,) else super().decode(tokens)
 
     tok = AliasTokenizer()
-    ref = s.ReferenceAnswer(s.RevisionId("a" * 64), "q", tok.encode("amber"), "amber")
+    ref = s.ReferenceAnswer(RevisionId("a" * 64), "q", tok.encode("amber"), "amber")
     alias = a.score_answer(raw_ids=(400, 2), reference=ref, tokenizer=tok, eos_id=2)
     assert alias.task_correct and alias.reference_token_match is False
     failed = a.score_answer(
@@ -1240,7 +1334,7 @@ def test_score_decoder_failure_is_unscorable() -> None:
         def decode(self, tokens: tuple[int, ...]) -> str:
             raise ValueError("do not persist this message")
 
-    ref = s.ReferenceAnswer(s.RevisionId("a" * 64), "q", (100,), "amber")
+    ref = s.ReferenceAnswer(RevisionId("a" * 64), "q", (100,), "amber")
     score = a.score_answer(
         raw_ids=(100, 2), reference=ref, tokenizer=BrokenTokenizer(), eos_id=2
     )
@@ -1299,10 +1393,9 @@ def test_calibration_gate_unique_pairs_and_thresholds(
     def wrong(indices: list[int]) -> tuple[a.QuestionResult, ...]:
         result = list(rows)
         for i in indices:
-            assert result[i].score is not None
-            result[i] = replace(
-                result[i], score=replace(result[i].score, task_correct=False)
-            )
+            score = result[i].score
+            assert score is not None
+            result[i] = replace(result[i], score=replace(score, task_correct=False))
         return tuple(result)
 
     # Spread seven failures across groups, preserving each group's floor.
