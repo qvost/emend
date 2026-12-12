@@ -481,3 +481,57 @@ def test_grouped_answer_forward_failure_keeps_partial_ids_and_unsafe_kind(
     scope.close()
     assert scope.ledger().live_state_bytes == 0
     weights.close()
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_interrupted_answer_retains_emitted_ids_and_original_interrupt(
+    monkeypatch: pytest.MonkeyPatch, grouped: bool
+) -> None:
+    from emend import study
+
+    weights = StorageWeights()
+    scope = weights.scope()
+    original = scope.replay((1,))
+    before = scope.fingerprint(original)
+    scratch = scope.fork(original)
+    forward = weights._forward
+    calls = 0
+    interrupt = KeyboardInterrupt()
+    accounting = RuntimeError("Injected interruption accounting failure")
+
+    def fail_second(cache: Cache, tokens: tuple[int, ...]) -> Tensor:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise interrupt
+        return forward(cache, tokens)
+
+    peak = scope._record_peak
+
+    def fail_peak() -> None:
+        if grouped and calls == 2:
+            raise accounting
+        peak()
+
+    monkeypatch.setattr(weights, "_forward", fail_second)
+    monkeypatch.setattr(scope, "_record_peak", fail_peak)
+    with pytest.raises(BaseExceptionGroup if grouped else KeyboardInterrupt) as caught:
+        scope.answer(scratch, Query("interrupted", (6,), 128))
+    if grouped:
+        assert isinstance(caught.value, BaseExceptionGroup)
+        assert caught.value.exceptions == (interrupt, accounting)
+    else:
+        assert caught.value is interrupt
+    assert study._partial_tokens(caught.value) == (7,)
+    errors = study._errors(caught.value, "ask.answer")
+    assert [error.kind for error in errors] == (
+        ["interrupted", "backend"] if grouped else ["interrupted"]
+    )
+    assert study._unsafe(errors)
+    monkeypatch.undo()
+    assert scope.ledger().emitted_tokens == 1
+    scope.release(scratch)
+    assert scope.fingerprint(original) == before
+    scope.close()
+    assert scope.ledger().live_state_bytes == 0
+    weights.close()

@@ -743,8 +743,13 @@ class StateBackend:
                 if token == 2 or index == query.max_new_tokens - 1:
                     break
                 self._advance_scratch(allocation, (token,))
-        except Exception as error:
-            raise AnswerError(error, tuple(answer)) from error
+        except BaseException as error:
+            if isinstance(error, Exception):
+                raise AnswerError(error, tuple(answer)) from error
+            # Keep interruption identity and ordered grouped leaves while exposing
+            # output to the runtime's partial-answer path.
+            error.__dict__["partial_tokens"] = tuple(answer)
+            raise
         return tuple(answer)
 
     def _advance_scratch(
