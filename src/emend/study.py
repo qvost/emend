@@ -1534,6 +1534,65 @@ def run_study(
     explicitly failed/partial report after cleanup and publication. Artifact
     failures raise StudyArtifactError with that in-memory report attached.
     """
+    return _execute_study(source=source, workload=workload, plan=plan, methods=methods)
+
+
+def _run_study_with_weights(
+    *,
+    source: SealedSource,
+    workload: Workload,
+    plan: StudyPlan,
+    methods: tuple[FullReplay, ...],
+    weights: _Weights,
+    attestation: bytes,
+) -> StudyReport:
+    """Run fresh treatment scopes under an assay's attested shared weights.
+
+    The assay retains the full attestation once and owns shared load and close.
+    Child execution artifacts reference its SHA-256 instead of copying it.
+    """
+    try:
+        parent = json.loads(attestation)
+        provenance = parent["backend_provenance"]
+        expected = plan.execution
+        matches = (
+            _encode(parent) == attestation
+            and parent["environment_digest"] == expected.resolved_environment
+            and _digest(parent["environment"]) == expected.resolved_environment
+            and parent["numerical_policy_digest"] == expected.numerical_policy
+            and _digest(provenance["numerical_policy"]) == expected.numerical_policy
+            and provenance["model_id"] == expected.model_id
+            and provenance["model_revision"] == expected.weight_revision
+            and provenance["fla_revision"] == expected.source_revision
+            and provenance["config_sha256"] == expected.configuration
+            and provenance["tokenizer_sha256"] == expected.tokenization.artifact
+            and provenance["vocabulary_size"] == expected.vocabulary_size
+            and weights.eos_id == expected.eos_id
+            and weights.frozen_eval
+        )
+    except (ValueError, TypeError, KeyError) as error:
+        raise StudyAdmissionError("invalid shared execution attestation") from error
+    if not matches:
+        raise StudyAdmissionError("shared execution attestation differs from plan")
+    return _execute_study(
+        source=source,
+        workload=workload,
+        plan=plan,
+        methods=methods,
+        borrowed=weights,
+        attestation=attestation,
+    )
+
+
+def _execute_study(
+    *,
+    source: SealedSource,
+    workload: Workload,
+    plan: StudyPlan,
+    methods: tuple[FullReplay, ...],
+    borrowed: _Weights | None = None,
+    attestation: bytes | None = None,
+) -> StudyReport:
     output, manifest = _admit(source, workload, plan, methods)
     try:
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -1541,7 +1600,7 @@ def run_study(
     except OSError as error:
         raise StudyAdmissionError("cannot reserve a new artifact directory") from error
     startup = _Recorder(plan)
-    weights: _Weights | None = None
+    weights = borrowed
     provenance: bytes | None = None
     primary: _Error | None = None
     cleanup: tuple[_Error, ...] = ()
@@ -1549,17 +1608,28 @@ def run_study(
     shared_close: tuple[_Attempt, ...] = ()
     blocked: str | None = None
     try:
+        if borrowed is not None:
+            assert attestation is not None
+            provenance = _encode(
+                {
+                    "parent_execution_evidence_sha256": hashlib.sha256(
+                        attestation
+                    ).hexdigest(),
+                    "shared_weights_lifetime": "owned by parent assay",
+                }
+            )
+        else:
 
-        def load() -> None:
-            nonlocal weights
-            weights = _load_weights(plan)
-            startup.weights = weights
+            def load() -> None:
+                nonlocal weights
+                weights = _load_weights(plan)
+                startup.weights = weights
 
-        startup.run("startup.load", load)
-        assert weights is not None
-        provenance = startup.run(
-            "startup.attest", lambda: _attest(weights, plan.execution)
-        )
+            startup.run("startup.load", load)
+            assert weights is not None
+            provenance = startup.run(
+                "startup.attest", lambda: _attest(weights, plan.execution)
+            )
     except _StepFailed as failed:
         primary, cleanup = failed.error, failed.cleanup_errors
         blocked = "blocked by shared-weight startup failure"
@@ -1598,7 +1668,7 @@ def run_study(
                 )
             )
     finally:
-        if weights is not None:
+        if weights is not None and borrowed is None:
             recorder = _Recorder(plan, weights)
             try:
                 recorder.run("shared-teardown", weights.close, cleanup=True)

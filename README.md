@@ -43,7 +43,7 @@ uv run --locked ruff format --check src/emend tests/test_context.py tests/test_s
 uv run --locked mypy src/emend
 ```
 
-All 64 source tests and 47 study tests pass on Python 3.11.18, with Ruff and strict mypy checks. The [source tests](tests/test_context.py) cover retained token examples, cumulative deletion orders, invalid revisions and a token-boundary counterexample. The [study tests](tests/test_study.py) use scalar CPU doubles to check adoption, independent questions, partial outputs, resource failures, cleanup and bounded artifacts. These deterministic checks establish no model quality or timing result.
+All 64 source tests and 49 study tests pass on Python 3.11.18, with Ruff and strict mypy checks. The [source tests](tests/test_context.py) cover retained token examples, cumulative deletion orders, invalid revisions and a token-boundary counterexample. The [study tests](tests/test_study.py) use scalar CPU doubles to check adoption, independent questions, partial outputs, resource failures, cleanup and bounded artifacts. These deterministic checks establish no model quality or timing result.
 
 ## Next milestone
 

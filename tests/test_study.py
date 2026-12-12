@@ -973,3 +973,73 @@ def test_cost_missing_device_peak_blocks_real_expansion_and_host_gate(
         source=source, workload=Workload(()), plan=plan, methods=(FullReplay(),)
     )
     assert report.primary_error.kind == "budget" and report.skipped_treatments == 1
+
+
+def test_borrowed_weights_close_each_scope_and_reference_parent_attestation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: SealedSource
+) -> None:
+    weights = Weights(source)
+    monkeypatch.setattr(
+        s, "_load_weights", lambda _: pytest.fail("borrowed call loaded weights")
+    )
+    workload = Workload((Ask(source.base, Query("q", (3,), 2)),))
+    plan = plan_for(tmp_path, source, workload)
+    attestation = s._attest(weights, plan.execution)
+    for index in range(2):
+        child_plan = replace(plan, output=tmp_path / "artifacts" / f"child-{index}")
+        report = s._run_study_with_weights(
+            source=source,
+            workload=workload,
+            plan=child_plan,
+            methods=(FullReplay(),),
+            weights=weights,
+            attestation=attestation,
+        )
+        assert report.status == "complete" and not weights.closed
+        assert report.startup_attempts == report.shared_teardown_attempts == ()
+        assert weights.scopes[index].closed
+        assert all(state.released for state in weights.scopes[index].states)
+        child = json.loads((child_plan.output / "execution.json").read_bytes())
+        assert (
+            child["parent_execution_evidence_sha256"]
+            == hashlib.sha256(attestation).hexdigest()
+        )
+        assert "backend_provenance" not in child
+    assert len(weights.scopes) == 2
+    assert all(scope.weights is weights for scope in weights.scopes)
+    weights.close()
+
+
+def test_borrowed_publication_failure_cleans_scope_and_leaves_shared_owner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: SealedSource
+) -> None:
+    weights = Weights(source)
+    plan = plan_for(tmp_path, source)
+    attestation = s._attest(weights, plan.execution)
+    with pytest.raises(s.StudyAdmissionError):
+        s._run_study_with_weights(
+            source=source,
+            workload=Workload(()),
+            plan=plan,
+            methods=(FullReplay(),),
+            weights=weights,
+            attestation=s._encode({"unattested": True}),
+        )
+    assert not plan.output.exists() and not weights.scopes
+
+    def fail_publish(*args: object, **kwargs: object) -> None:
+        raise OSError("Injected child publication failure")
+
+    monkeypatch.setattr(s, "_publish", fail_publish)
+    with pytest.raises(s.StudyArtifactError):
+        s._run_study_with_weights(
+            source=source,
+            workload=Workload(()),
+            plan=plan,
+            methods=(FullReplay(),),
+            weights=weights,
+            attestation=attestation,
+        )
+    assert weights.scopes[0].closed and not weights.closed
+    assert all(state.released for state in weights.scopes[0].states)
+    weights.close()
