@@ -99,7 +99,7 @@ The byte budget for observations is distinct from correction capacity. Oracle lo
 
 ## Teachers, fallback, and cost
 
-The runner creates replay teachers in an evaluator-only type. Adapters cannot receive that type, answer labels, or the evaluation plan. The reference independently replays the exact retained tokens. Shared token fixtures get independent boundary checks so a single edit-construction bug cannot silently define both prediction and answer.
+For a later learned comparison, the runner must create replay teachers in an evaluator-only type. Adapters must not receive that type, answer labels, or the evaluation plan. The reference must independently replay the exact retained tokens. Shared token fixtures need independent boundary checks so a single edit-construction bug cannot silently define both prediction and answer. The current frozen assay scores interpreter references; this teacher comparison remains uncollected.
 
 A deployable fallback uses declared structural checks or a calibration-frozen score. Neither certifies semantic correctness. Runtime replay, including failed proposals before it, is charged. A teacher comparison may score results offline, but cannot secretly decide when the inference method falls back.
 

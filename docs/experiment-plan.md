@@ -30,7 +30,7 @@ Advance when the oracle, cursor, and no-alias checks agree. These are planned ch
 
 ## Validate the task and representation
 
-Prepare an exploratory assay of 32 base contexts, with 8 reserved for calibration and 24 for evaluation. Use 8 to 16 structured records and 512 to 1,792 source tokens per context. Ask two independent questions per revision. Reserve up to 128 query tokens and 128 answer tokens within a total 2,048-token budget. All values are proposed pilot sizes.
+The preparation proposal used 32 base contexts, with 8 reserved for calibration and 24 for evaluation, 8 to 16 structured records and 512 to 1,792 source tokens per context, and two independent questions per revision. It reserved up to 128 query tokens and 128 answer tokens within a total 2,048-token budget. [Plan 004](../plans/004-frozen-assay.md) now defines the fixed executable frozen assay.
 
 Include no deletion, either single deletion, their union, both transaction orders, and a repeated deletion. Use latest-surviving-value tasks with overwritten keys, distinct-key controls, retained restatements, and delayed repeated keys. Score the frozen model itself. Do not hide weak-backbone cases by reporting only replay-correct examples.
 
