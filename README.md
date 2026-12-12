@@ -30,6 +30,7 @@ Compare the complete workload against tuned checkpoint replay, Unwrite, matched 
 | [Example manifest](sketch/run.example.json) | Draft experiment choices and unresolved fields. |
 | [Glossary](GLOSSARY.md) | Domain terms used throughout the project. |
 | [Implementation status](plans/README.md) | Milestone evidence, ownership and current gates. |
+| [Frozen assay outcome](docs/frozen-assay-v1.md) | Retained resource failure, commands, evidence hashes and unresolved gates. |
 
 ## Development
 
@@ -43,10 +44,10 @@ uv run --locked ruff format --check src/emend tests examples
 uv run --locked mypy src/emend
 ```
 
-All 64 source tests, 62 study tests and 57 assay tests pass on Python 3.11.18, with Ruff and strict mypy checks. The [source tests](tests/test_context.py) cover retained token examples, cumulative deletion orders, invalid revisions and a token-boundary counterexample. The [study tests](tests/test_study.py) use scalar CPU doubles to check adoption, independent questions, partial outputs, resource failures, cleanup and bounded artifacts. The [assay tests](tests/test_assay.py) check one shared model lifetime across 224 scopes, calibration gating, decoded scoring, evidence inspection and failure retention. These deterministic checks establish no model quality or timing result.
+The latest source and study baseline passed 64 source tests and 62 study tests. After the status validation fix, all 59 assay tests passed on Python 3.11.18, with focused Ruff and strict mypy checks. The [source tests](tests/test_context.py) cover retained token examples, cumulative deletion orders, invalid revisions and a token-boundary counterexample. The [study tests](tests/test_study.py) use scalar CPU doubles to check adoption, independent questions, partial outputs, resource failures, cleanup and bounded artifacts. The [assay tests](tests/test_assay.py) check one shared model lifetime across 224 scopes, calibration gating, decoded scoring, evidence inspection and failure retention. These deterministic checks establish no model quality or timing result.
 
-## Next milestone
+## Current research gate
 
-Run the frozen assay on separate calibration and evaluation contexts. The refreshed source-bound evidence passes numerical, ownership and replay checks. The real replay smoke completed 16 questions with no operational errors, but its token-reference score was 0/16. Timer, interruption and cleanup fault checks pass. Correction capacity and learned repair depend on a usable decoded task result. The [execution record](docs/execution.md) gives the model environment, commands and bounded evidence.
+The original frozen assay reached its 1,800-second deadline before calibration completed. It retained all scheduled rows, closed its model process and left evaluation unopened. This is a resource failure with task quality unresolved. It does not permit version two, correction capacity or learned repair. The [assay outcome](docs/frozen-assay-v1.md) records the partial observations, exact commands, evidence hashes and required gates. Further model work needs a reviewed execution and resource decision. The [execution record](docs/execution.md) retains the passing bounded backend and replay evidence.
 
 The initial scope is deletion of records from a sealed source. Insertions, replacements, appending after repair, and serving APIs require later work. Approximate state repair does not establish privacy erasure or undo external actions.

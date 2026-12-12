@@ -317,3 +317,18 @@ peaks were 844,826,112 and 1,130,364,928 bytes, below the frozen ceilings.
 The retained fixture includes an actual tokenizer boundary witness and the
 study index binds raw answers, costs and execution provenance. This run
 establishes bounded integration and supports no performance claim.
+
+## Frozen assay outcome
+
+The original Plan 004 assay completed its run and final frozen CLI inspection
+on 12 December 2026. It reached the 1,800-second deadline during calibration
+and exited 3. All 928 scheduled event rows remain retained, with 31 complete
+calibration scopes, one failed scope and evaluation unopened. Every opened
+scope closed with zero live owned state, and the model process exited.
+
+This is an operational resource failure. Task quality remains unresolved, and
+the attempt permits neither version two nor representation or learned gates.
+The [assay closeout](frozen-assay-v1.md) records commands, environment, partial
+observations, resource limits, teardown and artifact hashes. The reviewed
+reader fix integrated after original inspection and process teardown preserves
+the failed report and rejects an unsupported negative status.
