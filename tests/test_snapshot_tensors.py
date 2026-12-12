@@ -6,7 +6,7 @@ import os
 import weakref
 from collections.abc import Callable, Iterator
 from dataclasses import replace
-from typing import Never, cast
+from typing import Literal, Never, cast
 
 import pytest
 
@@ -40,6 +40,7 @@ driver.active = _denied_driver
 
 from fla.models.cache_utils import Cache, FLALayer  # noqa: E402
 
+from emend._replay_origin import ReplayOrigin, token_digest  # noqa: E402
 from emend._snapshot_tensors import (  # noqa: E402
     READOUT_BYTES,
     STATE_BYTES,
@@ -51,7 +52,17 @@ from emend._snapshot_tensors import (  # noqa: E402
     PendingCopy,
     ReadyCopy,
     SourceView,
+    _storage_counts,
 )
+from emend.backend import (  # noqa: E402
+    FrozenModel,
+    StateBackend,
+    StateHandle,
+    StateOwnershipError,
+    _Allocation,
+    _SnapshotOperation,
+)
+from emend.context import RevisionId, SourceId  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -541,6 +552,7 @@ def test_failure_after_complete_copies_never_publishes_ready(
             assert caught.value is primary
             with pytest.raises(CopyOwnershipError):
                 owner.acknowledge(pending, receipt, post_observation=lambda: None)
+    assert pending is not None
     with pytest.raises(CopyOwnershipError):
         owner.complete(pending)
     with pytest.raises(CopyOwnershipError):
@@ -819,3 +831,215 @@ def test_rejects_distinct_frombuffer_storages_with_overlapping_byte_ranges(
         owner.stage(source)
     assert owner.ledger().allocation_attempts == 0
     owner.close()
+
+
+def _move_scope(
+    copier: CopyOwner, cursor: int = 65
+) -> tuple[FrozenModel, StateBackend, _Allocation, _SnapshotOperation]:
+    weights = FrozenModel(
+        torch.nn.Linear(1, 1).eval().requires_grad_(False), {"test_double": True}
+    )
+    scope = weights.scope()
+    allocation = scope._register(cursor)
+    origin = ReplayOrigin(
+        SourceId("a" * 64),
+        RevisionId("b" * 64),
+        cursor,
+        token_digest((1,) * cursor),
+        "c" * 64,
+        "d" * 64,
+    )
+    operation = _SnapshotOperation(0, "import", origin, copier=copier)
+    operation.scope, operation.allocation = scope, allocation
+    allocation.import_operation = operation
+    scope._snapshot_operations.append(operation)
+    scope._snapshot_active = True
+    return weights, scope, allocation, operation
+
+
+def test_move_uses_exact_registered_destination_and_invalidates_all_donor_aliases(
+    source: SourceView,
+) -> None:
+    snapshots, donor = CopyOwner(), CopyOwner()
+    snapshot = ready(snapshots, source)
+    pending = donor.stage(snapshot)
+    receipt = donor.complete(pending)
+    assert snapshots.ledger().lent_copies == 0
+    copy = donor.acknowledge(pending, receipt, post_observation=lambda: None)
+    record = donor._get(copy)
+    original = payload(donor, copy)
+    before = donor.ledger()
+    weights, scope, allocation, operation = _move_scope(donor)
+    donor._move_ready(copy, scope=scope, state=allocation.handle)
+    assert allocation.cache is original.cache and allocation.logits is original.logits
+    assert allocation.handoff is not None and allocation.handoff.custody == "allocation"
+    assert record.payload is None and record.source is None
+    assert record.source_owner is None and record.source_record is None
+    assert record.pending is None and record.receipt is None and record.ready is None
+    assert all(slot.tensor is None for slot in record.slots)
+    assert not donor._records and not donor._issued
+    after = donor.ledger()
+    for name in (
+        "allocation_attempts",
+        "allocation_attempted_bytes",
+        "allocated_bytes",
+        "copy_attempted_bytes",
+        "copy_confirmed_bytes",
+        "copy_unknown_bytes",
+        "peak_owned_bytes",
+    ):
+        assert getattr(before, name) == getattr(after, name)
+    assert after.live_records == after.live_bytes.total == 0
+    assert operation.transferred_bytes.total == STATE_BYTES + READOUT_BYTES
+    for issued in (copy, pending):
+        with pytest.raises(CopyOwnershipError):
+            donor.release(issued)
+    with pytest.raises(CopyOwnershipError):
+        donor.complete(pending)
+    with pytest.raises(CopyOwnershipError):
+        donor.acknowledge(pending, receipt, post_observation=lambda: None)
+    with pytest.raises(CopyOwnershipError):
+        donor._move_ready(copy, scope=scope, state=allocation.handle)
+    exact(
+        source,
+        SourceView(allocation.cache, allocation.logits, allocation.handle.cursor),
+    )
+    operation.status = "moved"
+    allocation.handoff = None
+    scope._snapshot_active = False
+    snapshots.close()
+    allocation.logits.add_(1)
+    scope.release(allocation.handle)
+    assert scope.ledger().live_state_bytes == scope.ledger().live_readout_bytes == 0
+    assert donor.ledger().copy_confirmed_bytes == before.copy_confirmed_bytes
+    scope.close()
+    weights.close()
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "forged-ready",
+        "foreign-state",
+        "forged-state",
+        "unregistered",
+        "wrong-copier",
+        "nonempty",
+        "inactive",
+        "borrowed",
+        "cpu",
+    ],
+)
+def test_move_rejects_unregistered_or_leased_custody(
+    source: SourceView, invalid: str
+) -> None:
+    donor, consumer = CopyOwner(), CopyOwner()
+    copy = ready(donor, source)
+    weights, scope, allocation, operation = _move_scope(donor)
+    selected = copy
+    state = allocation.handle
+    if invalid == "forged-ready":
+        selected = replace(copy)
+    elif invalid == "foreign-state":
+        state = StateHandle(object(), 0, 65)
+    elif invalid == "forged-state":
+        state = replace(state)
+    elif invalid == "unregistered":
+        scope._snapshot_operations.clear()
+    elif invalid == "wrong-copier":
+        operation.copier = consumer
+    elif invalid == "nonempty":
+        allocation.partial.append(torch.zeros(1))
+    elif invalid == "inactive":
+        scope._snapshot_active = False
+    elif invalid == "borrowed":
+        consumer.stage(copy)
+    else:
+        weights.device = torch.device("cuda:0")
+    with pytest.raises((CopyOwnershipError, StateOwnershipError)):
+        donor._move_ready(selected, scope=scope, state=state)
+    assert allocation.cache is None and allocation.logits is None
+    assert allocation.handoff is None
+    assert donor.ledger().live_bytes.total == STATE_BYTES + READOUT_BYTES
+    scope._snapshot_active = False
+    weights.device = torch.device("cpu")
+    allocation.import_operation = None
+    scope._snapshot_operations.clear()
+    consumer.close()
+    donor.close()
+    scope.close()
+    weights.close()
+
+
+@pytest.mark.parametrize("custody", ["copier", "allocation"])
+def test_move_interruption_keeps_one_explicit_owner(
+    source: SourceView,
+    monkeypatch: pytest.MonkeyPatch,
+    custody: Literal["copier", "allocation"],
+) -> None:
+    donor = CopyOwner()
+    copy = ready(donor, source)
+    record = donor._get(copy)
+    weights, scope, allocation, operation = _move_scope(donor)
+    check = scope._check_snapshot_handoff
+    primary = KeyboardInterrupt("Move boundary")
+    selected = custody
+
+    def interrupt(
+        owned: _Allocation, *, custody: Literal["copier", "allocation"]
+    ) -> None:
+        check(owned, custody=custody)
+        assert scope.ledger().live_state_bytes == STATE_BYTES
+        assert scope.ledger().live_readout_bytes == READOUT_BYTES
+        for action in (
+            scope.close,
+            lambda: scope.release(allocation.handle),
+            lambda: scope.replay((1,)),
+            lambda: donor.release(copy),
+            donor.close,
+        ):
+            with pytest.raises((StateOwnershipError, CopyOwnershipError)):
+                action()
+        if custody == selected:
+            raise primary
+
+    monkeypatch.setattr(scope, "_check_snapshot_handoff", interrupt)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        donor._move_ready(copy, scope=scope, state=allocation.handle)
+    assert caught.value is primary
+    if custody == "copier":
+        assert allocation.cache is None and allocation.logits is None
+        assert allocation.handoff is None
+        assert donor._get(copy) is record
+        assert donor.ledger().live_bytes.total == STATE_BYTES + READOUT_BYTES
+    else:
+        assert (
+            allocation.handoff is not None
+            and allocation.handoff.custody == "allocation"
+        )
+        assert allocation.cache is not None and allocation.logits is not None
+        assert record.payload is None and record.source is None
+        assert record.source_owner is None and record.source_record is None
+        assert (
+            record.pending is None and record.receipt is None and record.ready is None
+        )
+        assert all(slot.tensor is None for slot in record.slots)
+        assert donor.ledger().live_bytes.total == 0
+        assert not donor._records and not donor._issued
+    assert scope.ledger().live_state_bytes == STATE_BYTES
+    assert scope.ledger().live_readout_bytes == READOUT_BYTES
+    scope._snapshot_active = False
+    operation.status = "failed"
+    scope.close()
+    assert (
+        scope.ledger().live_state_bytes == scope.snapshot_ledger().live_bytes.total == 0
+    )
+    weights.close()
+
+
+def test_storage_counts_merges_distinct_overlapping_intervals() -> None:
+    backing = bytearray(64)
+    first = torch.frombuffer(backing, dtype=torch.bfloat16, count=16)
+    second = torch.frombuffer(backing, dtype=torch.bfloat16, count=16, offset=2)
+    assert first.untyped_storage().data_ptr() != second.untyped_storage().data_ptr()
+    assert _storage_counts(((0, first), (0, second), (0, first))).state == 34

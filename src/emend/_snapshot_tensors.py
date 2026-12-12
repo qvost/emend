@@ -6,14 +6,17 @@ retained IDs and acceptance separately. This module performs no model work.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 from fla.models.cache_utils import Cache, FLALayer
 from torch import Tensor
+
+if TYPE_CHECKING:
+    from .backend import StateBackend, StateHandle, _SnapshotOperation
 
 STATE_BYTES = 25_755_648
 READOUT_BYTES = 64_000
@@ -111,7 +114,7 @@ class _Slot:
 
 @dataclass
 class _Record:
-    pending: PendingCopy
+    pending: PendingCopy | None
     slots: list[_Slot] = field(
         default_factory=lambda: [_Slot() for _ in range(FIELD_COUNT)]
     )
@@ -173,6 +176,29 @@ def _interval(tensor: Tensor) -> tuple[int, int]:
 
 def _overlap(first: tuple[int, int], second: tuple[int, int]) -> bool:
     return first[0] < second[1] and second[0] < first[1]
+
+
+def _storage_counts(tensors: Iterable[tuple[int, Tensor]]) -> ByteCounts:
+    """Count resident byte intervals, including distinct overlapping storages."""
+    intervals: dict[str, list[tuple[int, int, int]]] = {}
+    for kind, tensor in tensors:
+        start, end = _interval(tensor)
+        intervals.setdefault(str(tensor.device), []).append((start, end, kind))
+    counts = [0, 0]
+    for spans in intervals.values():
+        events: dict[int, list[int]] = {}
+        for start, end, kind in spans:
+            events.setdefault(start, [0, 0])[kind] += 1
+            events.setdefault(end, [0, 0])[kind] -= 1
+        active = [0, 0]
+        previous = 0
+        for position, changes in sorted(events.items()):
+            if active[0] or active[1]:
+                counts[int(active[0] == 0)] += position - previous
+            active[0] += changes[0]
+            active[1] += changes[1]
+            previous = position
+    return ByteCounts(*counts)
 
 
 def _validate(view: SourceView) -> tuple[Tensor, ...]:
@@ -283,6 +309,7 @@ class CopyOwner:
         self._closing = False
         self._closed = False
         self._observing = False
+        self._moving = False
         self._allocation_attempts = 0
         self._allocation_attempted = [0, 0]
         self._allocated = [0, 0]
@@ -290,19 +317,30 @@ class CopyOwner:
         self._confirmed = [0, 0]
         self._peak = 0
         self._errors: list[CopyFailure] = []
+        self._runtime_operation: _SnapshotOperation | None = None
 
     def _failure(
         self, record: _Record | None, stage: str, error: BaseException
     ) -> None:
+        if self._runtime_operation is not None:
+            self._runtime_operation.latch()
         if record is not None:
             if record.primary is None:
                 record.primary = error
             record.state = (
                 CopyState.FAILED_SAFE if record.safe else CopyState.FAILED_UNCERTAIN
             )
-        self._errors.append(
-            CopyFailure(stage, type(error).__name__, _safe_error_text(error))
-        )
+
+        def record_error(error: BaseException) -> None:
+            if isinstance(error, BaseExceptionGroup):
+                for child in error.exceptions:
+                    record_error(child)
+            else:
+                self._errors.append(
+                    CopyFailure(stage, type(error).__name__, _safe_error_text(error))
+                )
+
+        record_error(error)
 
     def _get(
         self, handle: PendingCopy | ReadyCopy, *, releasing: bool = False
@@ -317,6 +355,7 @@ class CopyOwner:
             record is None
             or self._closed
             or self._observing
+            or self._moving
             or (self._closing and not releasing)
         ):
             raise CopyOwnershipError("Released reference or closing owner")
@@ -337,17 +376,12 @@ class CopyOwner:
             record.source_owner = None
 
     def _owned(self, *, partial: bool = False) -> ByteCounts:
-        sizes: dict[int, tuple[int, int]] = {}
-        for record in self._records.values():
-            if partial and record.state is CopyState.READY:
-                continue
-            for index, slot in enumerate(record.slots):
-                if slot.tensor is not None:
-                    storage = slot.tensor.untyped_storage()
-                    sizes[storage.data_ptr()] = (int(index == 96), storage.nbytes())
-        return ByteCounts(
-            sum(size for kind, size in sizes.values() if kind == 0),
-            sum(size for kind, size in sizes.values() if kind == 1),
+        return _storage_counts(
+            (int(index == 96), slot.tensor)
+            for record in self._records.values()
+            if not partial or record.state is not CopyState.READY
+            for index, slot in enumerate(record.slots)
+            if slot.tensor is not None
         )
 
     def ledger(self) -> CopyLedger:
@@ -401,6 +435,7 @@ class CopyOwner:
             self._closing
             or self._closed
             or self._observing
+            or self._moving
             or any(
                 record.state is CopyState.FAILED_UNCERTAIN
                 for record in self._records.values()
@@ -541,6 +576,68 @@ class CopyOwner:
         record.state = CopyState.READY
         return record.ready
 
+    def _move_ready(
+        self, ready: ReadyCopy, *, scope: StateBackend, state: StateHandle
+    ) -> None:
+        """Move one acknowledged copy into its registered CPU import allocation."""
+        from .backend import StateBackend, _SnapshotHandoff
+
+        if type(scope) is not StateBackend:
+            raise CopyOwnershipError("Move requires a StateBackend destination")
+
+        record = self._get(ready)
+        if (
+            type(ready) is not ReadyCopy
+            or record.state is not CopyState.READY
+            or record.payload is None
+            or record.borrowers
+            or record.source_record is not None
+            or record.source_owner is not None
+            or record.source is not None
+            or not record.safe
+        ):
+            raise CopyOwnershipError("Only an unleased ready copy can move")
+        allocation = scope._snapshot_move_target(self, state)
+        payload = record.payload
+        fields = _validate(payload)
+        if any(
+            slot.tensor is not tensor
+            for slot, tensor in zip(record.slots, fields, strict=True)
+        ):
+            raise CopyOwnershipError("Ready slots differ from the validated payload")
+        handoff = _SnapshotHandoff(self, payload)
+        allocation.handoff = handoff
+        self._moving = True
+        try:
+            allocation.cache, allocation.logits = payload.cache, payload.logits
+            scope._check_snapshot_handoff(allocation, custody="copier")
+            transferred = _storage_counts(
+                (int(index == 96), tensor) for index, tensor in enumerate(fields)
+            )
+            # This assignment commits custody. The finally path retires all donor
+            # references even if validation after invalidation is interrupted.
+            try:
+                handoff.custody = "allocation"
+            finally:
+                if handoff.custody == "allocation":
+                    record.payload = record.source = None
+                    record.source_record = record.source_owner = None
+                    record.pending = record.receipt = record.ready = None
+                    for slot in record.slots:
+                        slot.tensor = None
+                    self._issued.pop(ready._serial, None)
+                    self._records.pop(ready._serial, None)
+            assert allocation.import_operation is not None
+            allocation.import_operation.transferred_bytes = transferred
+            scope._check_snapshot_handoff(allocation, custody="allocation")
+        except BaseException:
+            if handoff.custody == "copier":
+                allocation.cache = allocation.logits = None
+                allocation.handoff = None
+            raise
+        finally:
+            self._moving = False
+
     def _release_tensor(self, tensor: Tensor) -> None:
         """CPU disposal needs no device call. The registered slot is cleared next."""
 
@@ -592,13 +689,14 @@ class CopyOwner:
         del self._records[copy._serial]
 
     def close(self, *, post_observation: Callable[[], None] | None = None) -> None:
-        if self._observing:
+        if self._observing or self._moving:
             raise CopyOwnershipError("Cannot close during acknowledgment")
         if self._closed:
             return
         self._closing = True
         failures: list[BaseException] = []
         for record in tuple(self._records.values()):
+            assert record.pending is not None
             recorded = len(self._errors)
             try:
                 self.release(record.pending)

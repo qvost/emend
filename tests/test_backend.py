@@ -47,11 +47,25 @@ pytest.importorskip("fla")
 from fla.models.cache_utils import Cache  # noqa: E402
 
 from emend._replay_origin import ReplayOrigin, token_digest  # noqa: E402
+from emend._snapshot_tensors import (  # noqa: E402
+    READOUT_BYTES,
+    ByteCounts,
+    CopyOwner,
+    CopyOwnershipError,
+    PayloadError,
+    PendingCopy,
+    SourceView,
+    _storage_counts,
+)
+from emend._snapshot_tensors import _validate as _validate_payload  # noqa: E402
 from emend.backend import (  # noqa: E402
     STATE_BYTES,
     CompatibilityError,
     FrozenModel,
+    SnapshotHandle,
+    SnapshotOwner,
     StateBackend,
+    StateHandle,
     StateOwnershipError,
     _Allocation,
     _TokenGraph,
@@ -59,7 +73,18 @@ from emend.backend import (  # noqa: E402
     source_schema,
     split_packed_mlp,
 )
-from emend.context import Query, RevisionId, SourceId  # noqa: E402
+from emend.context import (  # noqa: E402
+    Digest,
+    InvalidRevisionError,
+    Query,
+    RecordId,
+    Revision,
+    RevisionId,
+    SealedSource,
+    SourceId,
+    TokenizationPin,
+    TokenRecord,
+)
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -2214,4 +2239,1093 @@ def test_capture_registers_pool_before_fallible_stream_cleanup(
     )
     assert scope.ledger().live_graphs == 0
     assert workspace.pool is workspace.state_pool is None
+    weights.close()
+
+
+class CpuSnapshotWeights(FrozenModel):
+    """Full CPU storage writer with the snapshot contract's BF16 readout."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            torch.nn.Linear(1, 1).eval().requires_grad_(False), {"test_double": True}
+        )
+
+    def _forward(self, cache: Cache, tokens: tuple[int, ...]) -> Tensor:
+        for index in range(24):
+            if index < len(cache.layers):
+                fields = cache.layers[index].state
+                recurrent, conv = fields["recurrent_state"], fields["conv_state"]
+                for tensor in (recurrent, *conv):
+                    tensor.add_(len(tokens))
+            else:
+                recurrent = torch.full((1, 4, 256, 256), float(index))
+                conv = tuple(
+                    torch.full((1, 1024, 4), float(index + i), dtype=torch.bfloat16)
+                    for i in range(3)
+                )
+            for tensor in (recurrent, *conv):
+                tensor.flatten()[0] = -0.0
+            cache.update(
+                recurrent_state=recurrent,
+                conv_state=conv,
+                layer_idx=index,
+                offset=len(tokens),
+            )
+        logits = torch.zeros(1, 1, 32000, dtype=torch.bfloat16)
+        logits[..., 7] = 1
+        logits.flatten()[0] = -0.0
+        return logits
+
+
+def _cpu_snapshot_source() -> SealedSource:
+    return SealedSource.seal(
+        prefix=(1,),
+        records=tuple(TokenRecord(RecordId(str(i)), (i + 5,)) for i in range(4)),
+        tokenization=TokenizationPin(
+            Digest("a" * 64), Digest("b" * 64), "piecewise-record-blocks-v1", 1
+        ),
+    )
+
+
+def _cpu_snapshot_origin(source: SealedSource, revision: Revision) -> ReplayOrigin:
+    tokens = source.retained_tokens(revision)
+    return ReplayOrigin(
+        source.id, revision.id, len(tokens), token_digest(tokens), "c" * 64, "d" * 64
+    )
+
+
+def _cpu_snapshot_setup() -> tuple[
+    CpuSnapshotWeights,
+    StateBackend,
+    SealedSource,
+    ReplayOrigin,
+    StateHandle,
+    SnapshotOwner,
+]:
+    weights = CpuSnapshotWeights()
+    scope, source = weights.scope(), _cpu_snapshot_source()
+    origin = _cpu_snapshot_origin(source, source.base)
+    tokens = source.retained_tokens(source.base)
+    state = scope.replay(tokens)
+    scope.bind_origin(state, tokens=tokens, origin=origin)
+    return (
+        weights,
+        scope,
+        source,
+        origin,
+        state,
+        SnapshotOwner(source, base_origin=origin),
+    )
+
+
+def _cpu_snapshot_save(
+    scope: StateBackend,
+    source: SealedSource,
+    origin: ReplayOrigin,
+    state: StateHandle,
+    snapshots: SnapshotOwner,
+    observe: Callable[[], None] = lambda: None,
+) -> SnapshotHandle:
+    return scope.save_snapshot(
+        state,
+        snapshots=snapshots,
+        revision=source.base,
+        expected=origin,
+        post_observation=observe,
+    )
+
+
+def _cpu_snapshot_import(
+    scope: StateBackend,
+    source: SealedSource,
+    origin: ReplayOrigin,
+    snapshot: SnapshotHandle,
+    snapshots: SnapshotOwner,
+    observe: Callable[[], None] = lambda: None,
+) -> StateHandle:
+    return scope.materialize_snapshot(
+        snapshot,
+        snapshots=snapshots,
+        revision=source.base,
+        expected=origin,
+        post_observation=observe,
+    )
+
+
+def _cpu_snapshot_view(scope: StateBackend, state: StateHandle) -> SourceView:
+    allocation = scope._get(state)
+    assert allocation.cache is not None and allocation.logits is not None
+    return SourceView(allocation.cache, allocation.logits, state.cursor)
+
+
+def _cpu_snapshot_counts(scope: StateBackend) -> tuple[int, ...]:
+    ledger = scope.ledger()
+    return (
+        ledger.input_tokens,
+        ledger.attempted_input_tokens,
+        ledger.emitted_tokens,
+        ledger.preparation_input_tokens,
+        ledger.preparation_attempted_input_tokens,
+        ledger.preparation_wall_ns,
+        ledger.preparation_reset_wall_ns,
+        ledger.workspace_imports,
+        ledger.workspace_exports,
+    )
+
+
+def test_cpu_snapshot_runtime_exact_independent_imports_and_costs() -> None:
+    weights, scope, source, origin, state, snapshots = _cpu_snapshot_setup()
+    first, second = weights.scope(), weights.scope()
+    source_view = _cpu_snapshot_view(scope, state)
+    before = _cpu_snapshot_counts(scope)
+    saved = _cpu_snapshot_save(scope, source, origin, state, snapshots)
+    assert not hasattr(saved, "cache") and not hasattr(saved, "logits")
+    snapshot_operation = snapshots._get(saved)
+    assert snapshot_operation.ready is not None
+    snapshot_view = snapshot_operation.copier._get(snapshot_operation.ready).payload
+    assert snapshot_view is not None
+    imported = [
+        _cpu_snapshot_import(target, source, origin, saved, snapshots)
+        for target in (first, second)
+    ]
+    assert _cpu_snapshot_counts(scope) == before
+    views = [
+        source_view,
+        snapshot_view,
+        *(
+            _cpu_snapshot_view(target, item)
+            for target, item in zip((first, second), imported, strict=True)
+        ),
+    ]
+    intervals: list[tuple[int, int]] = []
+    containers: set[int] = set()
+    expected_fields = _validate_payload(source_view)
+    for view in views:
+        fields = _validate_payload(view)
+        assert len(fields) == 97
+        assert [
+            view.cursor,
+            view.cache._seen_tokens,
+            *(layer._seen_tokens for layer in view.cache.layers),
+        ] == [origin.cursor] * 26
+        assert all(
+            torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+            for a, b in zip(expected_fields, fields, strict=True)
+        )
+        assert all(bool(torch.signbit(tensor.flatten()[0])) for tensor in fields)
+        identities = {
+            id(view.cache),
+            id(view.cache.layers),
+            *(
+                id(item)
+                for layer in view.cache.layers
+                for item in (layer, layer.state, layer.state["conv_state"])
+            ),
+        }
+        assert containers.isdisjoint(identities)
+        containers.update(identities)
+        for tensor in fields:
+            storage = tensor.untyped_storage()
+            span = (storage.data_ptr(), storage.data_ptr() + storage.nbytes())
+            assert all(
+                span[1] <= previous[0] or previous[1] <= span[0]
+                for previous in intervals
+            )
+            intervals.append(span)
+    for target, item in zip((first, second), imported, strict=True):
+        target.validate_origin(item, expected=origin)
+        assert target._get(item).replay_tokens_sha256 is None
+        assert _cpu_snapshot_counts(target) == (0,) * 9
+        ledger = target.snapshot_ledger()
+        assert ledger.transferred_bytes == ByteCounts(STATE_BYTES, READOUT_BYTES)
+        assert (
+            ledger.live_bytes.total == 0
+            and ledger.peak_owned_bytes == STATE_BYTES + READOUT_BYTES
+        )
+        operation = ledger.operations[-1]
+        assert operation.status == "moved" and operation.copy.live_records == 0
+        assert (
+            operation.copy.copy_confirmed_bytes
+            == operation.copy.allocated_bytes
+            == ledger.transferred_bytes
+        )
+        assert {name for name, ns in operation.windows_ns if ns > 0} >= {
+            "stage",
+            "validation",
+            "post-observation",
+            "transfer",
+            "import",
+        }
+    scratch = first.fork(imported[0])
+    consumed = first.consume(imported[0], (9,))
+    for child in (scratch, consumed):
+        assert first._get(child).origin is None
+        with pytest.raises(CompatibilityError):
+            first.bind_origin(
+                child, tokens=source.retained_tokens(source.base), origin=origin
+            )
+    assert first.answer(scratch, Query("scratch", (9,), 2)) == (7, 7)
+    first.close()
+    assert first.snapshot_ledger().transferred_bytes == ByteCounts(
+        STATE_BYTES, READOUT_BYTES
+    )
+    assert (
+        first.snapshot_ledger().operations[-1].copy.copy_confirmed_bytes.total
+        == STATE_BYTES + READOUT_BYTES
+    )
+    later = weights.scope()
+    again = _cpu_snapshot_import(later, source, origin, saved, snapshots)
+    assert later.fingerprint(again) == scope.fingerprint(state)
+    scope.close()
+    second.close()
+    snapshots.close()
+    assert snapshots.ledger().closed and snapshots.ledger().live_bytes.total == 0
+    assert (
+        snapshots.ledger().operations[0].copy.copy_confirmed_bytes.total
+        == STATE_BYTES + READOUT_BYTES
+    )
+    later.validate_origin(again, expected=origin)
+    later.close()
+    weights.close()
+
+
+def test_cpu_snapshot_runtime_guards_survive_complete_and_overlap_is_counted() -> None:
+    weights, scope, source, origin, state, snapshots = _cpu_snapshot_setup()
+    saved_handles: list[SnapshotHandle] = []
+
+    def save_observe() -> None:
+        assert snapshots.ledger().source_leases == 1
+        for action in (
+            lambda: scope.release(state),
+            scope.close,
+            lambda: scope.replay((1,)),
+            lambda: scope.consume(state, (9,)),
+            lambda: scope.fork(state),
+            lambda: scope._advance_scratch(scope._get(state), (9,)),
+            snapshots.close,
+            lambda: _cpu_snapshot_save(scope, source, origin, state, snapshots),
+        ):
+            with pytest.raises(StateOwnershipError):
+                action()
+
+    saved = _cpu_snapshot_save(scope, source, origin, state, snapshots, save_observe)
+    saved_handles.append(saved)
+    target, other = weights.scope(), weights.scope()
+    prior = target.replay((1,))
+    prior_bytes = target.ledger().live_state_bytes + target.ledger().live_readout_bytes
+    before = _cpu_snapshot_counts(target)
+
+    def import_observe() -> None:
+        context, scope_ledger = snapshots.ledger(), target.ledger()
+        assert context.lent_copies == 0
+        assert target.snapshot_ledger().operations[-1].copy.borrowed_sources == 0
+        assert (
+            context.live_bytes.total
+            + scope_ledger.live_state_bytes
+            + scope_ledger.live_readout_bytes
+            == prior_bytes + 2 * (STATE_BYTES + READOUT_BYTES)
+        )
+        assert target.snapshot_ledger().live_bytes.total == STATE_BYTES + READOUT_BYTES
+        for action in (
+            lambda: snapshots.release(saved),
+            snapshots.close,
+            target.close,
+            lambda: target.release(prior),
+            lambda: _cpu_snapshot_import(other, source, origin, saved, snapshots),
+            lambda: target.replay((1,)),
+            lambda: target.fork(prior),
+        ):
+            with pytest.raises(StateOwnershipError):
+                action()
+
+    result = _cpu_snapshot_import(
+        target, source, origin, saved, snapshots, import_observe
+    )
+    assert _cpu_snapshot_counts(target) == before
+    assert target.ledger().peak_owned_bytes == prior_bytes + STATE_BYTES + READOUT_BYTES
+    assert snapshots.ledger().source_leases == 0
+    target.release(result)
+    target.close()
+    other.close()
+    scope.close()
+    with pytest.raises(StateOwnershipError):
+        weights.close()
+    snapshots.release(saved)
+    snapshots.release(saved)
+    assert snapshots.ledger().live_bytes.total == 0
+    with pytest.raises(StateOwnershipError):
+        weights.close()
+    snapshots.close()
+    weights.close()
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "source_id",
+        "revision_id",
+        "cursor",
+        "tokens_sha256",
+        "execution_pin_sha256",
+        "attestation_sha256",
+    ],
+)
+def test_cpu_snapshot_runtime_rejects_changed_origins_before_copy(field: str) -> None:
+    weights, scope, source, origin, state, snapshots = _cpu_snapshot_setup()
+    changed = {
+        "source_id": replace(origin, source_id=SourceId("f" * 64)),
+        "revision_id": replace(origin, revision_id=RevisionId("f" * 64)),
+        "cursor": replace(origin, cursor=origin.cursor + 1),
+        "tokens_sha256": replace(origin, tokens_sha256="f" * 64),
+        "execution_pin_sha256": replace(origin, execution_pin_sha256="f" * 64),
+        "attestation_sha256": replace(origin, attestation_sha256="f" * 64),
+    }[field]
+    with pytest.raises(CompatibilityError):
+        SnapshotOwner(source, base_origin=changed) if field not in (
+            "execution_pin_sha256",
+            "attestation_sha256",
+        ) else _cpu_snapshot_save(scope, source, changed, state, snapshots)
+    assert snapshots.ledger().operations == ()
+    saved = _cpu_snapshot_save(scope, source, origin, state, snapshots)
+    target = weights.scope()
+    with pytest.raises(CompatibilityError):
+        _cpu_snapshot_import(target, source, changed, saved, snapshots)
+    assert target.snapshot_ledger().operations == ()
+    target.close()
+    scope.close()
+    snapshots.close()
+    weights.close()
+
+
+@pytest.mark.parametrize(
+    "failure", ["forged", "foreign", "released", "weights", "revision"]
+)
+def test_cpu_snapshot_runtime_rejects_snapshot_identity_and_bindings(
+    failure: str,
+) -> None:
+    weights, scope, source, origin, state, snapshots = _cpu_snapshot_setup()
+    saved = _cpu_snapshot_save(scope, source, origin, state, snapshots)
+    target = weights.scope()
+    other_owner = SnapshotOwner(source, base_origin=origin)
+    other_weights = CpuSnapshotWeights()
+    alternate = other_weights.scope()
+    if failure == "released":
+        snapshots.release(saved)
+    with pytest.raises((StateOwnershipError, InvalidRevisionError)):
+        if failure == "forged":
+            _cpu_snapshot_import(target, source, origin, replace(saved), snapshots)
+        elif failure == "foreign":
+            _cpu_snapshot_import(target, source, origin, saved, other_owner)
+        elif failure == "weights":
+            _cpu_snapshot_import(alternate, source, origin, saved, snapshots)
+        elif failure == "revision":
+            target.materialize_snapshot(
+                saved,
+                snapshots=snapshots,
+                revision=replace(source.base, retained_tokens=99),
+                expected=origin,
+                post_observation=lambda: None,
+            )
+        else:
+            _cpu_snapshot_import(target, source, origin, saved, snapshots)
+    assert not target._live and not alternate._live
+    for current in (scope, target, alternate):
+        current.close()
+    snapshots.close()
+    other_owner.close()
+    weights.close()
+    other_weights.close()
+
+
+def test_cpu_snapshot_runtime_duplicate_and_fifth_revision_are_rejected() -> None:
+    weights, scope, source, origin, state, snapshots = _cpu_snapshot_setup()
+    saved = _cpu_snapshot_save(scope, source, origin, state, snapshots)
+    with pytest.raises(StateOwnershipError):
+        _cpu_snapshot_save(scope, source, origin, state, snapshots)
+    for index in range(4):
+        revision = source.delete(
+            source.base, frozenset(RecordId(str(i)) for i in range(index + 1))
+        ).target
+        expected = _cpu_snapshot_origin(source, revision)
+        tokens = source.retained_tokens(revision)
+        candidate = scope.replay(tokens)
+        scope.bind_origin(candidate, tokens=tokens, origin=expected)
+        if index == 3:
+            with pytest.raises(StateOwnershipError):
+                scope.save_snapshot(
+                    candidate,
+                    snapshots=snapshots,
+                    revision=revision,
+                    expected=expected,
+                    post_observation=lambda: None,
+                )
+        else:
+            scope.save_snapshot(
+                candidate,
+                snapshots=snapshots,
+                revision=revision,
+                expected=expected,
+                post_observation=lambda: None,
+            )
+        scope.release(candidate)
+    assert (
+        len(snapshots.ledger().operations)
+        == len(snapshots.ledger().live_revisions)
+        == 4
+    )
+    assert snapshots.ledger().live_bytes.total == 103278592
+    snapshots.release(saved)
+    with pytest.raises(StateOwnershipError):
+        _cpu_snapshot_save(scope, source, origin, state, snapshots)
+    scope.close()
+    snapshots.close()
+    weights.close()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "missing-readout",
+        "scratch",
+        "unstamped",
+        "logits-dtype",
+        "metadata",
+        "alias",
+        "foreign-state",
+        "released-state",
+        "forged-state",
+        "hidden-storage",
+    ],
+)
+def test_cpu_snapshot_runtime_invalid_save_never_publishes(failure: str) -> None:
+    weights, scope, source, origin, state, snapshots = _cpu_snapshot_setup()
+    allocation = scope._get(state)
+    assert allocation.cache is not None and allocation.logits is not None
+    other = weights.scope()
+    candidate = state
+    if failure == "missing-readout":
+        allocation.logits = None
+    elif failure == "scratch":
+        candidate = scope.fork(state)
+    elif failure == "unstamped":
+        allocation.clear_origin()
+    elif failure == "logits-dtype":
+        allocation.logits = allocation.logits.float()
+    elif failure == "metadata":
+        allocation.cache.extra = None
+    elif failure == "alias":
+        fields = allocation.cache.layers[0].state
+        fields["conv_state"] = (fields["conv_state"][0],) * 3
+    elif failure == "foreign-state":
+        candidate = other.replay(source.retained_tokens(source.base))
+    elif failure == "released-state":
+        scope.release(state)
+    elif failure == "forged-state":
+        candidate = replace(state)
+    else:
+        allocation.logits = torch.zeros(32001, dtype=torch.bfloat16)[:32000].reshape(
+            1, 1, 32000
+        )
+    with pytest.raises((CompatibilityError, StateOwnershipError, PayloadError)):
+        _cpu_snapshot_save(scope, source, origin, candidate, snapshots)
+    assert all(
+        operation.status == "failed" for operation in snapshots.ledger().operations
+    )
+    assert all(
+        operation.copy.allocation_attempts == 0
+        for operation in snapshots.ledger().operations
+    )
+    scope.close()
+    other.close()
+    snapshots.close()
+    weights.close()
+
+
+@pytest.mark.parametrize("kind", ["save", "import"])
+@pytest.mark.parametrize(
+    "failure", ["allocation", "copy", "completion", "validation", "post-observation"]
+)
+def test_cpu_snapshot_runtime_failed_operations_preserve_costs_and_prior_state(
+    monkeypatch: pytest.MonkeyPatch, kind: str, failure: str
+) -> None:
+    weights, scope, source, origin, state, snapshots = _cpu_snapshot_setup()
+    saved = (
+        _cpu_snapshot_save(scope, source, origin, state, snapshots)
+        if kind == "import"
+        else None
+    )
+    target = weights.scope() if kind == "import" else scope
+    prior = target.replay((1,)) if kind == "import" else state
+    fingerprint = target.fingerprint(prior)
+    before = _cpu_snapshot_counts(target)
+    observed: list[CopyOwner] = []
+    allocation_calls = 0
+    copy_calls = 0
+    completion_calls = 0
+    primary = RuntimeError(f"Injected {kind} {failure}")
+    allocate, copy, complete = CopyOwner._allocate, CopyOwner._copy, CopyOwner.complete
+
+    def fail_allocate(copier: CopyOwner, tensor: Tensor) -> Tensor:
+        nonlocal allocation_calls
+        if not observed:
+            observed.append(copier)
+        operation = snapshots._operations[-1]
+        assert (
+            operation.copier is copier and target._snapshot_operations[-1] is operation
+        )
+        if kind == "import":
+            assert operation.allocation is not None
+            assert target._get(operation.allocation.handle).cache is None
+        allocation_calls += 1
+        if failure == "allocation" and allocation_calls == 3:
+            raise primary
+        return allocate(copier, tensor)
+
+    def fail_copy(copier: CopyOwner, destination: Tensor, value: Tensor) -> None:
+        nonlocal copy_calls
+        copy_calls += 1
+        if failure == "copy" and copy_calls == 3:
+            raise primary
+        copy(copier, destination, value)
+
+    def completion() -> None:
+        nonlocal completion_calls
+        completion_calls += 1
+        if completion_calls == 1:
+            raise primary
+
+    def fail_complete(copier: CopyOwner, pending: PendingCopy) -> object:
+        if failure == "completion":
+            copier._completion = completion
+        if failure == "validation":
+            payload = copier._get(pending).payload
+            assert payload is not None
+            payload.logits.flatten()[-1] = float("nan")
+        return complete(copier, pending)
+
+    def observe() -> None:
+        assert failure == "post-observation"
+        raise primary
+
+    monkeypatch.setattr(CopyOwner, "_allocate", fail_allocate)
+    monkeypatch.setattr(CopyOwner, "_copy", fail_copy)
+    monkeypatch.setattr(CopyOwner, "complete", fail_complete)
+    with pytest.raises(PayloadError if failure == "validation" else RuntimeError):
+        if saved is None:
+            _cpu_snapshot_save(
+                scope,
+                source,
+                origin,
+                state,
+                snapshots,
+                observe if failure == "post-observation" else lambda: None,
+            )
+        else:
+            _cpu_snapshot_import(
+                target,
+                source,
+                origin,
+                saved,
+                snapshots,
+                observe if failure == "post-observation" else lambda: None,
+            )
+    assert observed
+    operation = snapshots.ledger().operations[-1]
+    assert operation.status == "failed" and operation.errors
+    assert operation.copy.allocation_attempts == (
+        3 if failure in ("allocation", "copy") else 97
+    )
+    assert operation.copy.live_bytes.total == 0
+    assert operation.copy.allocated_bytes.total == (
+        1048576 + 8192
+        if failure == "allocation"
+        else 1048576 + 2 * 8192
+        if failure == "copy"
+        else STATE_BYTES + READOUT_BYTES
+    )
+    assert operation.copy.copy_unknown_bytes.total == (8192 if failure == "copy" else 0)
+    assert (
+        operation.copy.copy_confirmed_bytes.total
+        == operation.copy.copy_attempted_bytes.total
+        - operation.copy.copy_unknown_bytes.total
+    )
+    assert target.fingerprint(prior) == fingerprint
+    assert _cpu_snapshot_counts(target) == before
+    assert snapshots.ledger().source_leases == snapshots.ledger().lent_copies == 0
+    with pytest.raises(StateOwnershipError):
+        target.replay((1,))
+    with pytest.raises(StateOwnershipError):
+        _cpu_snapshot_save(scope, source, origin, state, snapshots)
+    monkeypatch.undo()
+    target.close()
+    scope.close()
+    snapshots.close()
+    weights.close()
+
+
+@pytest.mark.parametrize("kind", ["save", "import"])
+def test_cpu_snapshot_runtime_uncertain_stage_is_discoverable_after_scope_close(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    weights, scope, source, origin, state, snapshots = _cpu_snapshot_setup()
+    saved = (
+        _cpu_snapshot_save(scope, source, origin, state, snapshots)
+        if kind == "import"
+        else None
+    )
+    target = weights.scope() if kind == "import" else scope
+    copy = CopyOwner._copy
+    primary, cleanup = (
+        RuntimeError("Copy interrupted"),
+        RuntimeError("Completion remains unknown"),
+    )
+    unavailable = True
+    calls = 0
+
+    def completion() -> None:
+        if unavailable:
+            raise cleanup
+
+    def fail_copy(copier: CopyOwner, destination: Tensor, value: Tensor) -> None:
+        nonlocal calls
+        copier._completion = completion
+        calls += 1
+        if calls == 3:
+            raise primary
+        copy(copier, destination, value)
+
+    monkeypatch.setattr(CopyOwner, "_copy", fail_copy)
+    with pytest.raises(BaseExceptionGroup) as failed:
+        if saved is None:
+            _cpu_snapshot_save(scope, source, origin, state, snapshots)
+        else:
+            _cpu_snapshot_import(target, source, origin, saved, snapshots)
+    assert tuple(_leaves(failed.value)) == (primary, cleanup)
+    operation = snapshots._operations[-1]
+    assert operation.ready is None and operation.copier.ledger().live_records == 1
+    live = operation.copier.ledger().live_bytes.total
+    assert live == 1048576 + 2 * 8192
+    if kind == "save":
+        assert snapshots.ledger().source_leases == 1
+        assert operation.source_lease is not None
+        with pytest.raises(StateOwnershipError):
+            scope.release(state)
+        with pytest.raises(StateOwnershipError):
+            scope._advance_scratch(scope._get(state), (9,))
+    else:
+        assert snapshots.ledger().lent_copies == 1
+        assert saved is not None
+        with pytest.raises(CopyOwnershipError):
+            snapshots.release(saved)
+    with pytest.raises(BaseExceptionGroup):
+        target.close()
+    assert not target._closed and target in weights._scopes
+    assert target.snapshot_ledger().operations[-1].copy.live_bytes.total == live
+    if kind == "save":
+        assert snapshots.ledger().partial_bytes.total == live
+        assert snapshots.ledger().source_leases == 1
+        assert target.ledger().live_state_bytes == STATE_BYTES
+    else:
+        assert target.snapshot_ledger().partial_bytes.total == live
+        assert target.ledger().live_state_bytes == live
+    with pytest.raises(BaseExceptionGroup):
+        snapshots.close()
+    assert snapshots in weights._snapshot_owners and not snapshots.ledger().closed
+    unavailable = False
+    snapshots.close()
+    settled = operation.copier.ledger()
+    snapshots.close()
+    assert operation.copier.ledger() == settled
+    assert snapshots.ledger().source_leases == snapshots.ledger().lent_copies == 0
+    assert settled.copy_unknown_bytes.total == 8192 and settled.live_bytes.total == 0
+    assert operation.source_lease is None
+    target.close()
+    scope.close()
+    weights.close()
+
+
+@pytest.mark.parametrize("custody", ["copier", "allocation"])
+def test_cpu_snapshot_runtime_transfer_failure_has_one_storage_owner(
+    monkeypatch: pytest.MonkeyPatch, custody: Literal["copier", "allocation"]
+) -> None:
+    weights, scope, source, origin, state, snapshots = _cpu_snapshot_setup()
+    saved = _cpu_snapshot_save(scope, source, origin, state, snapshots)
+    target = weights.scope()
+    previous = target.replay((1,))
+    previous_fingerprint = target.fingerprint(previous)
+    check = target._check_snapshot_handoff
+    dispose = target._dispose
+    primary = KeyboardInterrupt("Transfer interrupted")
+    retained: list[_Allocation] = []
+
+    def fail_check(
+        allocation: _Allocation, *, custody: Literal["copier", "allocation"]
+    ) -> None:
+        check(allocation, custody=custody)
+        if custody == selected:
+            retained.append(allocation)
+            assert (
+                target.snapshot_ledger().live_bytes.total == STATE_BYTES + READOUT_BYTES
+            )
+            assert target.ledger().live_state_bytes == 2 * STATE_BYTES
+            raise primary
+
+    selected = custody
+
+    def fail_dispose(allocation: _Allocation) -> None:
+        if allocation.handle is not previous:
+            raise RuntimeError("Keep adopted storage registered")
+        dispose(allocation)
+
+    def fail_release(copier: CopyOwner, tensor: Tensor) -> Never:
+        raise RuntimeError("Keep donor storage registered")
+
+    monkeypatch.setattr(target, "_check_snapshot_handoff", fail_check)
+    if custody == "allocation":
+        monkeypatch.setattr(target, "_dispose", fail_dispose)
+    else:
+        monkeypatch.setattr(CopyOwner, "_release_tensor", fail_release)
+    with pytest.raises(BaseExceptionGroup) as caught:
+        _cpu_snapshot_import(target, source, origin, saved, snapshots)
+    assert tuple(_leaves(caught.value))[0] is primary
+    operation = snapshots._operations[-1]
+    allocation = retained[0]
+    if custody == "copier":
+        assert allocation.cache is None and allocation.logits is None
+        assert allocation.handoff is None
+        assert operation.copier.ledger().live_bytes.total == STATE_BYTES + READOUT_BYTES
+        assert operation.transferred_bytes.total == 0
+    else:
+        assert (
+            allocation.handoff is not None
+            and allocation.handoff.custody == "allocation"
+        )
+        assert allocation.cache is not None and allocation.logits is not None
+        assert allocation.origin is None
+        assert operation.copier.ledger().live_bytes.total == 0
+        assert not operation.copier._issued and not operation.copier._records
+        assert operation.transferred_bytes.total == STATE_BYTES + READOUT_BYTES
+    assert target.ledger().live_state_bytes == 2 * STATE_BYTES
+    assert target.ledger().live_readout_bytes == 2 * READOUT_BYTES
+    assert target.fingerprint(previous) == previous_fingerprint
+    monkeypatch.undo()
+    target.close()
+    assert (
+        target.ledger().live_state_bytes
+        == target.snapshot_ledger().live_bytes.total
+        == 0
+    )
+    scope.close()
+    snapshots.close()
+    weights.close()
+
+
+def test_cpu_snapshot_runtime_unprintable_primary_and_ordered_cleanup_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    formatted_latches: list[bool] = []
+
+    class UnprintableFailure(RuntimeError):
+        def __str__(self) -> str:
+            formatted_latches.append(scope._snapshot_failed and snapshots._failed)
+            raise RuntimeError("Formatting failed")
+
+    weights, scope, source, origin, state, snapshots = _cpu_snapshot_setup()
+    primary = UnprintableFailure("Observation")
+    first, last = RuntimeError("First disposal"), RuntimeError("Last disposal")
+    calls = 0
+    observed_latches: list[bool] = []
+
+    def observation() -> Never:
+        raise primary
+
+    def release(copier: CopyOwner, tensor: Tensor) -> None:
+        nonlocal calls
+        calls += 1
+        observed_latches.append(scope._snapshot_failed and snapshots._failed)
+        if calls == 1:
+            raise first
+        if calls == 97:
+            raise last
+
+    monkeypatch.setattr(CopyOwner, "_release_tensor", release)
+    with pytest.raises(BaseExceptionGroup) as caught:
+        _cpu_snapshot_save(scope, source, origin, state, snapshots, observation)
+    assert tuple(_leaves(caught.value)) == (primary, first, last)
+    assert calls == 97 and all(observed_latches)
+    assert formatted_latches and all(formatted_latches)
+    ledger = snapshots.ledger()
+    assert [error.kind for error in ledger.errors] == [
+        "UnprintableFailure",
+        "RuntimeError",
+        "RuntimeError",
+    ]
+    assert [error.stage for error in ledger.errors] == [
+        "post-observation",
+        "release",
+        "release",
+    ]
+    assert ledger.live_bytes.total == 1048576 + READOUT_BYTES
+    assert ledger.source_leases == 0
+    monkeypatch.undo()
+    scope.close()
+    assert snapshots.ledger().live_bytes.total > 0
+    snapshots.close()
+    assert snapshots.ledger().closed
+    weights.close()
+
+
+@pytest.mark.parametrize("kind", ["save", "import"])
+def test_cpu_snapshot_runtime_post_observation_drift_rejected(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    weights, scope, source, origin, state, snapshots = _cpu_snapshot_setup()
+    saved = (
+        _cpu_snapshot_save(scope, source, origin, state, snapshots)
+        if kind == "import"
+        else None
+    )
+    target = weights.scope() if kind == "import" else scope
+    retained = SealedSource.retained_tokens
+    drifted = False
+
+    def changed(value: SealedSource, revision: Revision) -> tuple[int, ...]:
+        result = retained(value, revision)
+        return (*result[:-1], 17) if drifted else result
+
+    def observe() -> None:
+        nonlocal drifted
+        drifted = True
+
+    monkeypatch.setattr(SealedSource, "retained_tokens", changed)
+    with pytest.raises(CompatibilityError):
+        if saved is None:
+            _cpu_snapshot_save(scope, source, origin, state, snapshots, observe)
+        else:
+            _cpu_snapshot_import(target, source, origin, saved, snapshots, observe)
+    assert snapshots.ledger().operations[-1].status == "failed"
+    assert snapshots.ledger().operations[-1].copy.live_bytes.total == 0
+    assert target.ledger().live_states == (1 if kind == "save" else 0)
+    target.close()
+    scope.close()
+    snapshots.close()
+    weights.close()
+
+
+def test_cpu_snapshot_runtime_cpu_guard_uses_no_cuda_queries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    weights, scope, source, origin, state, snapshots = _cpu_snapshot_setup()
+    saved = _cpu_snapshot_save(scope, source, origin, state, snapshots)
+    target = weights.scope()
+
+    def denied(*args: object, **kwargs: object) -> Never:
+        pytest.fail("CPU guard queried CUDA")
+
+    for name in (
+        "is_available",
+        "device_count",
+        "current_device",
+        "synchronize",
+        "memory_allocated",
+        "memory_reserved",
+        "max_memory_allocated",
+        "max_memory_reserved",
+        "get_device_properties",
+    ):
+        monkeypatch.setattr(torch.cuda, name, denied)
+    weights.device = torch.device("cuda:0")
+    with pytest.raises(CompatibilityError):
+        _cpu_snapshot_import(target, source, origin, saved, snapshots)
+    with pytest.raises(CompatibilityError):
+        _cpu_snapshot_save(scope, source, origin, state, snapshots)
+    assert not target._live and not target.snapshot_ledger().operations
+    weights.device = torch.device("cpu")
+    target.close()
+    scope.close()
+    snapshots.close()
+    weights.close()
+
+
+def test_cpu_snapshot_runtime_independent_storage_intervals_do_not_double_count() -> (
+    None
+):
+    backing = bytearray(48)
+    state = torch.frombuffer(backing, dtype=torch.float32, count=8)
+    readout = torch.frombuffer(backing, dtype=torch.bfloat16, count=16, offset=16)
+    assert state.untyped_storage().data_ptr() != readout.untyped_storage().data_ptr()
+    assert _storage_counts(((0, state), (0, state), (1, readout))) == ByteCounts(32, 16)
+
+
+def test_cpu_snapshot_runtime_safe_zero_byte_cleanup_failure_is_retained(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    weights, scope, source, origin, state, snapshots = _cpu_snapshot_setup()
+    saved = _cpu_snapshot_save(scope, source, origin, state, snapshots)
+    target = weights.scope()
+    primary = RuntimeError("Observation failed")
+    cleanup = RuntimeError("Cleanup failed after zero bytes")
+    close = CopyOwner.close
+
+    def observe() -> Never:
+        raise primary
+
+    def fail_close(
+        copier: CopyOwner, *, post_observation: Callable[[], None] | None = None
+    ) -> None:
+        close(copier, post_observation=post_observation)
+        assert copier.ledger().live_bytes.total == 0
+        raise cleanup
+
+    monkeypatch.setattr(CopyOwner, "close", fail_close)
+    with pytest.raises(BaseExceptionGroup) as caught:
+        _cpu_snapshot_import(target, source, origin, saved, snapshots, observe)
+    assert tuple(_leaves(caught.value)) == (primary, cleanup)
+    assert target.snapshot_ledger().live_bytes.total == 0
+    assert [error.message for error in snapshots.ledger().errors] == [
+        "Observation failed",
+        "Cleanup failed after zero bytes",
+    ]
+    assert snapshots._failed and target._snapshot_failed
+    monkeypatch.undo()
+    target.close()
+    scope.close()
+    snapshots.close()
+    weights.close()
+
+
+def test_cpu_snapshot_runtime_reused_exception_preserves_each_cleanup_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    weights, scope, source, origin, state, snapshots = _cpu_snapshot_setup()
+    saved = _cpu_snapshot_save(scope, source, origin, state, snapshots)
+    target = weights.scope()
+    primary = RuntimeError("Primary observation")
+    cleanup = RuntimeError("Repeated disposal failure")
+    calls = 0
+
+    def observe() -> Never:
+        raise primary
+
+    def release(copier: CopyOwner, tensor: Tensor) -> None:
+        nonlocal calls
+        calls += 1
+        if calls in (1, 97):
+            raise cleanup
+
+    monkeypatch.setattr(CopyOwner, "_release_tensor", release)
+    with pytest.raises(BaseExceptionGroup) as caught:
+        _cpu_snapshot_import(target, source, origin, saved, snapshots, observe)
+    assert tuple(_leaves(caught.value)) == (primary, cleanup, cleanup)
+    assert [error.message for error in target.snapshot_ledger().errors] == [
+        "Primary observation",
+        "Repeated disposal failure",
+        "Repeated disposal failure",
+    ]
+    monkeypatch.undo()
+    target.close()
+    scope.close()
+    snapshots.close()
+    weights.close()
+
+
+def test_cpu_snapshot_runtime_import_remains_independent_after_context_closes() -> None:
+    weights, scope, source, origin, state, snapshots = _cpu_snapshot_setup()
+    saved = _cpu_snapshot_save(scope, source, origin, state, snapshots)
+    target = weights.scope()
+    imported = _cpu_snapshot_import(target, source, origin, saved, snapshots)
+    snapshots.close()
+    assert snapshots not in weights._snapshot_owners
+    target._advance_scratch(target._get(imported), (9,))
+    assert target._get(imported).origin is None
+    target.release(imported)
+    scope.close()
+    target.close()
+    weights.close()
+
+
+@pytest.mark.parametrize("kind", ["save", "import"])
+@pytest.mark.parametrize("phase", ["completion", "post-observation"])
+def test_cpu_snapshot_runtime_nested_failure_leaves_survive_in_ledgers(
+    monkeypatch: pytest.MonkeyPatch, kind: str, phase: str
+) -> None:
+    weights, scope, source, origin, state, snapshots = _cpu_snapshot_setup()
+    saved = (
+        _cpu_snapshot_save(scope, source, origin, state, snapshots)
+        if kind == "import"
+        else None
+    )
+    target = weights.scope() if kind == "import" else scope
+    first, second = RuntimeError("First primary"), KeyboardInterrupt("Second primary")
+    repeated = RuntimeError("Repeated primary leaf")
+    primary = BaseExceptionGroup(
+        "Primary group",
+        [first, BaseExceptionGroup("Nested", [second, repeated, repeated])],
+    )
+    cleanup_first, cleanup_last = (
+        ValueError("First cleanup"),
+        RuntimeError("Last cleanup"),
+    )
+    cleanup = ExceptionGroup(
+        "Cleanup group",
+        [cleanup_first, ExceptionGroup("Nested cleanup", [cleanup_last])],
+    )
+    completion_calls = release_calls = 0
+    complete = CopyOwner.complete
+
+    def completion() -> None:
+        nonlocal completion_calls
+        completion_calls += 1
+        if completion_calls == 1:
+            raise primary
+
+    def finish(copier: CopyOwner, pending: PendingCopy) -> object:
+        if phase == "completion":
+            copier._completion = completion
+        return complete(copier, pending)
+
+    def observe() -> None:
+        if phase == "post-observation":
+            raise primary
+
+    def release(copier: CopyOwner, tensor: Tensor) -> None:
+        nonlocal release_calls
+        release_calls += 1
+        if release_calls in (1, 97):
+            raise cleanup
+
+    monkeypatch.setattr(CopyOwner, "complete", finish)
+    monkeypatch.setattr(CopyOwner, "_release_tensor", release)
+    with pytest.raises(BaseExceptionGroup) as caught:
+        if saved is None:
+            _cpu_snapshot_save(scope, source, origin, state, snapshots, observe)
+        else:
+            _cpu_snapshot_import(target, source, origin, saved, snapshots, observe)
+    primary_leaves = [first, second, repeated, repeated]
+    cleanup_leaves = [cleanup_first, cleanup_last] * 2
+    assert list(_leaves(caught.value)) == primary_leaves + cleanup_leaves
+    expected_errors = [
+        (
+            "complete" if phase == "completion" else phase,
+            type(error).__name__,
+            str(error),
+        )
+        for error in primary_leaves
+    ] + [("release", type(error).__name__, str(error)) for error in cleanup_leaves]
+    operation = snapshots.ledger().operations[-1]
+    for errors in (
+        operation.copy.errors,
+        operation.errors,
+        snapshots.ledger().errors,
+        target.snapshot_ledger().errors,
+    ):
+        assert [
+            (error.stage, error.kind, error.message) for error in errors
+        ] == expected_errors
+    assert snapshots._failed and target._snapshot_failed
+    assert release_calls == 97
+    monkeypatch.undo()
+    target.close()
+    scope.close()
+    snapshots.close()
     weights.close()
