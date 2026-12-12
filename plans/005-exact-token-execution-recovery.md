@@ -21,10 +21,10 @@
   [architecture](../docs/architecture.md), [ownership](../docs/ownership.md),
   [Plan 004](004-frozen-assay.md) and the retained
   [original assay closeout](../docs/frozen-assay-v1.md).
-- This is a reviewed-decision candidate. The exact prototype path, command,
-  limits and evidence schema remain unresolved until the backend owner supplies
-  them. No model command in this plan is ready to run until that receipt exists
-  and the coordinator reviews the execution decision.
+- The [short synthetic pilot](../docs/token-graph-prototype.md) passed with all
+  23 exact checks and clean process teardown. Its bound command and receipts are
+  retained. Production implementation and the longer/source-bound checks remain
+  in progress. Their exact commands require new source and resource bindings.
 
 ## Why this work is next
 
@@ -183,7 +183,7 @@ The backend owner controls that interpreter and the GPU.
 | Existing lint and format checks | `uv run --locked ruff check src/emend/backend.py tests/test_backend.py examples/model_preflight.py` and `uv run --locked ruff format --check src/emend/backend.py tests/test_backend.py examples/model_preflight.py` | Both exit 0 |
 | Existing strict model typing | `uv run --locked --extra model mypy src src/emend/backend.py tests/test_backend.py examples/model_preflight.py examples/replay_smoke.py` | Exit 0 |
 | Whitespace | `git diff --check` | Exit 0 |
-| Exact prototype | Unresolved. Backend owner supplies the actual file, argument array, controlled environment, limits and output paths before execution. | Retained exactness, lifecycle, token-accounting and resource results, with the command's exit code |
+| Exact prototype | Completed once. See the [pilot evidence](../docs/token-graph-prototype.md) for the exact array, environment binding and hashes. | Both processes exited 0; 23 exact checks and 30 timing rows retained; longer and failure checks remain pending |
 | Refreshed preflight and replay | Use `examples/model_preflight.py` and `examples/replay_smoke.py` with the existing local snapshot and new output paths. Exact arrays and environment are unresolved until the execution path is reviewed. | Source-bound prerequisite reports pass unchanged numerical bounds and cleanup checks |
 | Fresh assay prepare, inspect, run, inspect | Existing `examples/frozen_assay.py` subcommands. Exact evidence index, fresh destination and source guard are unresolved until prerequisites pass. | Stage receipts and preserved final report for exit 0, 2 or 3 |
 
