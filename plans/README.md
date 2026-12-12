@@ -244,6 +244,15 @@ physical source receipts separately. Independent design review approved this
 two-file unit. Implementation acceptance remains pending. Full 18-role assembly,
 publication, resource derivation and scientific release remain separate.
 
+[Plan 018](018-cpu-snapshot-recomputation.md) specifies independent synthetic CPU
+recomputation and continuation controls through the existing snapshot path.
+The new writer must depend on token values, order, layer and field, and compare
+misses, imports, branches and continuations against fresh replay without reuse.
+A read-only execution audit recommended this missing reference requirement.
+Independent design review approved the single new optional test module.
+Implementation acceptance, real-model parity, CUDA and scientific gates remain
+pending. Existing production files and test fixtures remain unchanged.
+
 ## Findings considered and rejected
 
 - A public serving API, UI and backend registry remain outside the accepted first research scope.
