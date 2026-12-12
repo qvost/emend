@@ -797,21 +797,49 @@ class _Recorder:
         self.token_offset = 0
         self.attempts: list[_Attempt] = []
 
+    def _synchronize(self) -> None:
+        if self.weights is not None:
+            self.weights.synchronize()
+
+    def _device_limits(self, memory: _Memory) -> None:
+        allocated = memory.cuda_peak_allocated_bytes
+        reserved = memory.cuda_peak_reserved_bytes
+        if allocated is None or reserved is None:
+            raise _Failure(
+                "incompatible",
+                "device peak hook unavailable; real expansion is blocked",
+            )
+        if max(allocated, reserved) > self.plan.resources.device_peak_bytes:
+            raise _Failure("budget", "absolute device allocator peak exceeds limit")
+
+    def _observe(self, stage: str) -> None:
+        pass
+
+    def _caught(self, error: BaseException, stage: str) -> None:
+        pass
+
+    def _begin(
+        self, backend: _StateBackend | None, stage: str
+    ) -> tuple[_Mark | None, tuple[_Error, ...]]:
+        return _safe_begin(backend, stage)
+
+    def _finish(
+        self,
+        mark: _Mark | None,
+        window: str,
+        backend: _StateBackend | None,
+        *,
+        partial: bool = False,
+    ) -> tuple[RuntimeCost, tuple[_Error, ...]]:
+        return _safe_finish(mark, window, backend, partial=partial)
+
     def _limits(self, memory: _Memory | None) -> None:
         if _host_hwm() > self.plan.resources.host_peak_bytes:
             raise _Failure(
                 "budget", "process lifetime host high-water mark exceeds limit"
             )
         if memory is not None:
-            allocated = memory.cuda_peak_allocated_bytes
-            reserved = memory.cuda_peak_reserved_bytes
-            if allocated is None or reserved is None:
-                raise _Failure(
-                    "incompatible",
-                    "device peak hook unavailable; real expansion is blocked",
-                )
-            if max(allocated, reserved) > self.plan.resources.device_peak_bytes:
-                raise _Failure("budget", "absolute device allocator peak exceeds limit")
+            self._device_limits(memory)
             if (
                 self.token_offset + memory.attempted_input_tokens
                 > self.plan.resources.max_total_consumed_tokens
@@ -821,47 +849,56 @@ class _Recorder:
     def run(
         self, stage: str, operation: Callable[[], _T], *, cleanup: bool = False
     ) -> _T:
-        start, timing_errors = _safe_begin(None, stage)
+        start, timing_errors = self._begin(None, stage)
         errors = list(timing_errors)
         before: _Memory | None = None
         value: _T | None = None
         try:
             if self.check_boundary is not None and not cleanup:
                 self.check_boundary()
-            if self.weights is not None:
-                self.weights.synchronize()
+            self._synchronize()
             before = _memory(self.backend) if self.backend is not None else None
+            self._observe(stage + ".before")
             if not cleanup:
                 self._limits(before)
         except BaseException as error:
+            self._caught(error, stage + ".before")
             errors.extend(_errors(error, stage + ".before"))
         if not errors or cleanup:
             try:
                 value = operation()
             except BaseException as error:
+                self._caught(error, stage)
                 errors.extend(_errors(error, stage))
         try:
-            if self.weights is not None:
-                self.weights.synchronize()
+            self._synchronize()
         except BaseException as error:
+            self._caught(error, stage + ".synchronize")
             errors.extend(_errors(error, stage + ".synchronize"))
         if self.check_boundary is not None and not cleanup:
             try:
                 self.check_boundary()
             except BaseException as error:
+                self._caught(error, stage + ".boundary")
                 errors.extend(_errors(error, stage + ".boundary"))
-        cost, failures = _safe_finish(
+        cost, failures = self._finish(
             replace(start, memory=before) if start is not None else None,
             stage,
             self.backend,
             partial=bool(errors),
         )
         errors.extend(failures)
+        try:
+            self._observe(stage + ".after")
+        except BaseException as error:
+            self._caught(error, stage + ".after")
+            errors.extend(_errors(error, stage + ".after"))
         if not failures:
             if not cleanup:
                 try:
                     self._limits(cost.memory)
                 except BaseException as error:
+                    self._caught(error, stage + ".resource")
                     errors.extend(_errors(error, stage + ".resource"))
         if errors and cost.coverage == "complete":
             cost = replace(
@@ -892,6 +929,19 @@ def _bind_method(method: FullReplay) -> _BoundReplay:
     return _BoundReplay()
 
 
+class _CanonicalDemand(Protocol):
+    def __call__(
+        self,
+        runtime: _TreatmentRuntime,
+        revision: Revision,
+        tokens: TokenIds,
+        stage: Literal["setup", "delete"],
+        event_index: int | None,
+    ) -> tuple[_State, ReplayOrigin]:
+        """Return a registered runtime-owned state with its checked origin."""
+        ...
+
+
 class _TreatmentRuntime:
     """Own one original anchor and independent accepted, candidate and query states."""
 
@@ -903,9 +953,11 @@ class _TreatmentRuntime:
         check_boundary: Callable[[], None] | None = None,
         *,
         attestation: bytes,
+        _canonical_demand: _CanonicalDemand | None = None,
     ) -> None:
         self.source, self.plan, self.weights = source, plan, weights
         self._attestation = attestation
+        self._canonical_demand = _canonical_demand
         self.recorder = _Recorder(plan, weights, check_boundary)
         self._backend: _StateBackend | None = None
         self._method: _BoundReplay | None = None
@@ -978,7 +1030,7 @@ class _TreatmentRuntime:
         self.recorder.run("setup.scope", scope)
         backend = self._backend
         assert backend is not None
-        self.workload_mark, failures = _safe_begin(backend, "workload")
+        self.workload_mark, failures = self.recorder._begin(backend, "workload")
         if failures:
             raise _StepFailed(failures[0], failures[1:])
 
@@ -988,8 +1040,13 @@ class _TreatmentRuntime:
         def replay() -> None:
             nonlocal tokens, origin
             tokens = self.source.retained_tokens(self.source.base)
-            origin = self._origin(self.source.base, tokens)
-            self._original = self._own(backend.replay(tokens))
+            if self._canonical_demand is None:
+                origin = self._origin(self.source.base, tokens)
+                self._original = self._own(backend.replay(tokens))
+            else:
+                self._original, origin = self._canonical_demand(
+                    self, self.source.base, tokens, "setup", None
+                )
 
         self.recorder.run("setup.replay", replay)
         assert self._original is not None
@@ -999,7 +1056,8 @@ class _TreatmentRuntime:
         def validate() -> None:
             state = self._original_state()
             backend.validate(state, retained_tokens=self.source.base.retained_tokens)
-            backend.bind_origin(state, tokens=tokens, origin=expected)
+            if self._canonical_demand is None:
+                backend.bind_origin(state, tokens=tokens, origin=expected)
             backend.validate_origin(state, expected=expected)
 
         self.recorder.run("setup.validate", validate)
@@ -1049,14 +1107,11 @@ class _TreatmentRuntime:
                     "delete.proposal", lambda: method.propose(target, base=None)
                 )
                 if proposal.revision != target:
-                    raise _StepFailed(
-                        _error(
-                            _Failure(
-                                "malformed", "proposal changed the checked target"
-                            ),
-                            "delete.proposal",
-                        )
+                    failure = _Failure(
+                        "malformed", "proposal changed the checked target"
                     )
+                    self.recorder._caught(failure, "delete.proposal")
+                    raise _StepFailed(_error(failure, "delete.proposal"))
                 tokens = self.recorder.run(
                     "delete.resolve", lambda: self.source.retained_tokens(target)
                 )
@@ -1064,8 +1119,13 @@ class _TreatmentRuntime:
 
                 def materialize() -> None:
                     nonlocal candidate, origin
-                    origin = self._origin(target, tokens)
-                    candidate = self._own(backend.replay(tokens))
+                    if self._canonical_demand is None:
+                        origin = self._origin(target, tokens)
+                        candidate = self._own(backend.replay(tokens))
+                    else:
+                        candidate, origin = self._canonical_demand(
+                            self, target, tokens, "delete", index
+                        )
 
                 self.recorder.run("delete.replay", materialize)
                 assert candidate is not None
@@ -1075,7 +1135,8 @@ class _TreatmentRuntime:
 
                 def validate() -> None:
                     backend.validate(checked, retained_tokens=target.retained_tokens)
-                    backend.bind_origin(checked, tokens=tokens, origin=expected)
+                    if self._canonical_demand is None:
+                        backend.bind_origin(checked, tokens=tokens, origin=expected)
                     backend.validate_origin(checked, expected=expected)
 
                 self.recorder.run("delete.validate", validate)
@@ -1215,6 +1276,10 @@ class _TreatmentRuntime:
             answer=answer,
         )
 
+    def _close_scope(self) -> None:
+        if self._backend is not None:
+            self._backend.close()
+
     def close(self) -> tuple[_Error, ...]:
         if self._closed:
             return self.close_errors
@@ -1236,7 +1301,7 @@ class _TreatmentRuntime:
 
             attempt("teardown.release", release)
         if self._backend is not None:
-            attempt("teardown.scope", self._backend.close)
+            attempt("teardown.scope", self._close_scope)
 
             def check_empty() -> None:
                 assert self._backend is not None
@@ -1320,6 +1385,18 @@ def _unsafe(errors: Sequence[_Error]) -> bool:
     )
 
 
+class _RuntimeFactory(Protocol):
+    def __call__(
+        self,
+        source: SealedSource,
+        plan: StudyPlan,
+        weights: _Weights,
+        check_boundary: Callable[[], None] | None = None,
+        *,
+        attestation: bytes,
+    ) -> _TreatmentRuntime: ...
+
+
 def _run_treatment(
     identity: str,
     method: FullReplay,
@@ -1331,8 +1408,9 @@ def _run_treatment(
     check_boundary: Callable[[], None] | None = None,
     *,
     attestation: bytes,
+    _runtime_factory: _RuntimeFactory = _TreatmentRuntime,
 ) -> tuple[_TreatmentResult, bool]:
-    runtime = _TreatmentRuntime(
+    runtime = _runtime_factory(
         source, plan, weights, check_boundary, attestation=attestation
     )
     runtime.recorder.token_offset = token_offset
@@ -1367,6 +1445,7 @@ def _run_treatment(
     except _StepFailed as failed:
         primary, cleanup = failed.error, failed.cleanup_errors
     except BaseException as failed:
+        runtime.recorder._caught(failed, "treatment")
         errors = _errors(failed, "treatment")
         primary, cleanup = errors[0], errors[1:]
     finally:
@@ -1379,26 +1458,28 @@ def _run_treatment(
         events.extend(_skip_events(workload, actual, reason, len(events)))
         backend = runtime._backend
         if runtime.workload_mark is not None:
-            workload_cost, failures = _safe_finish(
+            workload_cost, failures = runtime.recorder._finish(
                 runtime.workload_mark, "workload", backend, partial=primary is not None
             )
             final_errors.extend(failures)
-        mark, failures = _safe_begin(backend, "teardown")
+        mark, failures = runtime.recorder._begin(backend, "teardown")
         final_errors.extend(failures)
         before_close = len(runtime.recorder.attempts)
         try:
             close_errors = runtime.close()
         except BaseException as failure:
+            runtime.recorder._caught(failure, "teardown.unexpected")
             close_errors = _errors(failure, "teardown.unexpected")
             # close normally contains individual errors. This protects the
             # storage scope even from an unexpected runtime bookkeeping error.
             if backend is not None:
                 try:
-                    backend.close()
+                    runtime._close_scope()
                 except BaseException as secondary:
+                    runtime.recorder._caught(secondary, "teardown.emergency-scope")
                     close_errors += _errors(secondary, "teardown.emergency-scope")
         final_errors.extend(close_errors)
-        teardown, failures = _safe_finish(
+        teardown, failures = runtime.recorder._finish(
             mark, "teardown", backend, partial=bool(close_errors)
         )
         final_errors.extend(failures)
@@ -1438,7 +1519,10 @@ def _run_treatment(
 
 
 def _safe_begin(
-    backend: _StateBackend | None, stage: str
+    backend: _StateBackend | None,
+    stage: str,
+    *,
+    on_error: Callable[[BaseException, str], None] | None = None,
 ) -> tuple[_Mark | None, tuple[_Error, ...]]:
     mark: _Mark | None = None
     try:
@@ -1447,6 +1531,8 @@ def _safe_begin(
             mark, memory=_memory(backend) if backend is not None else None
         ), ()
     except BaseException as error:
+        if on_error is not None:
+            on_error(error, stage + ".accounting")
         return mark, _errors(error, stage + ".accounting")
 
 
@@ -1456,16 +1542,21 @@ def _safe_finish(
     backend: _StateBackend | None,
     *,
     partial: bool = False,
+    on_error: Callable[[BaseException, str], None] | None = None,
 ) -> tuple[RuntimeCost, tuple[_Error, ...]]:
     if mark is None:
         return _unmeasured(window, "measurement start failed"), ()
     try:
         return _finish(mark, window, backend, partial=partial), ()
     except BaseException as error:
+        if on_error is not None:
+            on_error(error, window + ".accounting")
         failures = _errors(error, window + ".accounting")
     try:
         cost = _finish(mark, window, partial=True)
     except BaseException as error:
+        if on_error is not None:
+            on_error(error, window + ".accounting")
         failures += _errors(error, window + ".accounting")
         cost = _unmeasured(window, "measurement finish failed")
     return replace(

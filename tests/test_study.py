@@ -9,7 +9,7 @@ import json
 import sys
 import time
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -2231,4 +2231,206 @@ def test_store_closes_when_report_assembly_exits(
             (tmp_path / "artifacts" / "run" / ".emend-terminal.json").read_bytes()
         )["reason"]
         == "interrupted"
+    )
+
+
+def test_private_demand_injection_preserves_proposal_noop_and_ownership(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: SealedSource
+) -> None:
+    weights = Weights(source)
+    plan = plan_for(tmp_path, source)
+    demands: list[tuple[str, int | None, Revision]] = []
+    proposed: list[Revision] = []
+    propose = _BoundReplay.propose
+
+    def proposal(
+        method: _BoundReplay, target: Revision, *, base: None = None
+    ) -> _ReplayProposal:
+        proposed.append(target)
+        return propose(method, target, base=base)
+
+    def demand(
+        runtime: s._TreatmentRuntime,
+        revision: Revision,
+        tokens: tuple[int, ...],
+        stage: str,
+        event_index: int | None,
+    ) -> tuple[s._State, ReplayOrigin]:
+        backend = runtime._backend
+        assert backend is not None
+        if stage == "delete":
+            assert proposed[-1] == revision
+        demands.append((stage, event_index, revision))
+        state = runtime._own(backend.replay(tokens))
+        expected = runtime._origin(revision, tokens)
+        backend.validate(state, retained_tokens=revision.retained_tokens)
+        backend.bind_origin(state, tokens=tokens, origin=expected)
+        backend.validate_origin(state, expected=expected)
+        return state, expected
+
+    monkeypatch.setattr(_BoundReplay, "propose", proposal)
+    runtime = s._TreatmentRuntime(
+        source, plan, weights, attestation=b"raw", _canonical_demand=demand
+    )
+    runtime.setup(FullReplay())
+    first, _ = edits(source)
+    assert runtime.delete(first.request, 3).adopted
+    accepted, revision = runtime._accepted, runtime.revision
+    counters = weights.scopes[0].calls.copy()
+    assert revision is not None
+    noop = runtime.delete(source.delete(revision, first.request.requested), 4)
+    assert noop.outcome == "unchanged" and not noop.adopted
+    assert runtime._accepted is accepted and runtime.revision == revision
+    assert weights.scopes[0].calls["replay"] == counters["replay"]
+    assert demands == [("setup", None, source.base), ("delete", 3, revision)]
+    assert proposed == [revision]
+    assert runtime.close() == ()
+
+
+def test_injected_allocation_is_owned_before_recorder_post_failure(
+    tmp_path: Path, source: SealedSource
+) -> None:
+    weights = Weights(source)
+    plan = plan_for(tmp_path, source)
+
+    def demand(
+        runtime: s._TreatmentRuntime,
+        revision: Revision,
+        tokens: tuple[int, ...],
+        stage: str,
+        event_index: int | None,
+    ) -> tuple[s._State, ReplayOrigin]:
+        assert runtime._backend is not None
+        state = runtime._own(runtime._backend.replay(tokens))
+        return state, runtime._origin(revision, tokens)
+
+    class Observe(s._Recorder):
+        def _observe(self, stage: str) -> None:
+            if stage == "setup.replay.after":
+                assert runtime._original in runtime._owned
+                raise Fault("post-observation")
+
+    runtime = s._TreatmentRuntime(
+        source, plan, weights, attestation=b"raw", _canonical_demand=demand
+    )
+    runtime.recorder = Observe(plan, weights)
+    with pytest.raises(s._StepFailed) as caught:
+        runtime.setup(FullReplay())
+    assert caught.value.error.stage == "setup.replay.after"
+    assert runtime._accepted is None and runtime.revision is None
+    assert runtime.close() == ()
+    assert all(state.released for state in weights.scopes[0].states)
+
+
+def test_runtime_factory_receives_exact_caller_inputs(
+    tmp_path: Path, source: SealedSource
+) -> None:
+    weights = Weights(source)
+    plan = plan_for(tmp_path, source)
+    called: list[s._TreatmentRuntime] = []
+    boundary_calls: list[bool] = []
+
+    def boundary() -> None:
+        boundary_calls.append(True)
+
+    def factory(
+        source: SealedSource,
+        plan: s.StudyPlan,
+        weights: s._Weights,
+        check_boundary: Callable[[], None] | None = None,
+        *,
+        attestation: bytes,
+    ) -> s._TreatmentRuntime:
+        assert weights is borrowed and attestation is raw and check_boundary is boundary
+        runtime = s._TreatmentRuntime(
+            source, plan, weights, check_boundary, attestation=attestation
+        )
+        called.append(runtime)
+        return runtime
+
+    borrowed, raw = weights, b"exact raw attestation"
+    result, unsafe = s._run_treatment(
+        "injected",
+        FullReplay(),
+        source,
+        Workload(()),
+        plan,
+        weights,
+        17,
+        boundary,
+        attestation=raw,
+        _runtime_factory=factory,
+    )
+    assert result.status == "complete" and not unsafe and len(called) == 1
+    assert called[0].recorder.token_offset == 17 and boundary_calls
+    assert not weights.closed and weights.scopes[0].closed
+
+
+def test_observation_errors_keep_order_and_never_block_cleanup(
+    tmp_path: Path, source: SealedSource
+) -> None:
+    weights = Weights(source)
+    plan = plan_for(tmp_path, source)
+    caught: list[tuple[BaseException, str]] = []
+    calls: list[str] = []
+    before, primary, after = Fault("before"), Fault("body"), Fault("after")
+
+    class Observe(s._Recorder):
+        def _observe(self, stage: str) -> None:
+            raise before if stage.endswith(".before") else after
+
+        def _caught(self, error: BaseException, stage: str) -> None:
+            caught.append((error, stage))
+
+    def operation() -> None:
+        calls.append("cleanup")
+        raise primary
+
+    recorder = Observe(plan, weights)
+    with pytest.raises(s._StepFailed):
+        recorder.run("close", operation, cleanup=True)
+    assert calls == ["cleanup"]
+    assert caught == [
+        (before, "close.before"),
+        (primary, "close"),
+        (after, "close.after"),
+    ]
+    attempt = recorder.attempts[0]
+    assert attempt.error is not None and attempt.error.kind == "before"
+    assert [error.kind for error in attempt.cleanup_errors] == ["body", "after"]
+
+
+def test_legacy_record_fields_policies_and_manifest_stay_cpu_free(
+    tmp_path: Path, source: SealedSource
+) -> None:
+    from dataclasses import fields
+
+    assert tuple(field.name for field in fields(s._TreatmentResult)) == (
+        "id",
+        "setup_status",
+        "final_revision",
+        "workload_complete",
+        "teardown_complete",
+        "status",
+        "setup_attempts",
+        "teardown_attempts",
+        "events",
+        "primary_error",
+        "cleanup_errors",
+        "workload_cost",
+        "teardown_cost",
+        "workload_plus_teardown",
+    )
+    plan = plan_for(tmp_path, source)
+    _, manifest = s._admit(source, Workload(()), plan, (FullReplay(),))
+    decoded = json.loads(manifest)
+    assert decoded["schema_version"] == "emend-replay-study-v1"
+    assert decoded["required_token_upper_bound"] == 6
+    assert decoded["policies"][s._FALLBACK]["contents"] == {
+        "attempts": 1,
+        "fallback": False,
+        "retry": False,
+    }
+    assert (
+        "cpu-causal" not in manifest.decode() and "mechanism" not in manifest.decode()
     )

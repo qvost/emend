@@ -357,6 +357,42 @@ class FrozenModel:
         scope._use_graph = False
         return scope
 
+    def _cpu_snapshot_owner(
+        self, source: SealedSource, *, base_origin: ReplayOrigin
+    ) -> SnapshotOwner:
+        """Admit an exclusive CPU context before any treatment allocation."""
+        model = self._model
+        if (
+            model is None
+            or not self.frozen_eval
+            or any(module.training for module in model.modules())
+            or any(parameter.requires_grad for parameter in model.parameters())
+            or self.device != torch.device("cpu")
+            or any(
+                tensor.device.type != "cpu"
+                for tensor in (*model.parameters(), *model.buffers())
+            )
+        ):
+            raise CompatibilityError(
+                "CPU snapshots require live frozen eval CPU weights"
+            )
+        if self._scopes or self._snapshot_owners:
+            raise StateOwnershipError(
+                "CPU context requires exclusive weights ownership"
+            )
+        owner = SnapshotOwner(source, base_origin=base_origin)
+        try:
+            owner._bind_weights(self)
+        except BaseException as primary:
+            try:
+                owner.close()
+            except BaseException as cleanup:
+                raise BaseExceptionGroup(
+                    "CPU owner registration and cleanup failed", [primary, cleanup]
+                ) from None
+            raise
+        return owner
+
     @property
     def frozen_eval(self) -> bool:
         return (
@@ -2197,6 +2233,38 @@ class StateBackend:
             allocation.import_operation.allocation = None
 
     def close(self) -> None:
+        self._close_owned(self.ledger)
+
+    def _cpu_snapshot_close(self, snapshots: SnapshotOwner) -> None:
+        """Dispose admitted CPU storage without querying a changed device setting."""
+        if self._closed:
+            return
+        if (
+            snapshots._weights is not self._weights
+            or snapshots not in self._weights._snapshot_owners
+        ):
+            raise StateOwnershipError("CPU cleanup requires its admitted context")
+        if self._graph is not None or self._use_graph:
+            raise CompatibilityError("CPU cleanup cannot release graph storage")
+
+        def owned_tensors() -> Iterator[Tensor]:
+            for allocation in self._live.values():
+                yield from allocation.partial
+                if allocation.cache is not None:
+                    yield from _state_tensors(allocation.cache)
+                if allocation.logits is not None:
+                    yield allocation.logits
+                if allocation.handoff is not None:
+                    yield from _state_tensors(allocation.handoff.payload.cache)
+                    yield allocation.handoff.payload.logits
+            for operation in self._snapshot_operations:
+                yield from (tensor for _, tensor in _copy_storage(operation))
+
+        if any(tensor.device.type != "cpu" for tensor in owned_tensors()):
+            raise CompatibilityError("CPU cleanup found non-CPU owned storage")
+        self._close_owned(lambda: None)
+
+    def _close_owned(self, observe: Callable[[], object]) -> None:
         if self._snapshot_active:
             raise StateOwnershipError("Cannot close during a snapshot operation")
         if self._closed:
@@ -2212,7 +2280,7 @@ class StateBackend:
                 except BaseException as error:
                     failures.append(error)
         try:
-            self.ledger()
+            observe()
         except BaseException as error:
             failures.append(error)
         if self._graph is not None:
@@ -2226,7 +2294,7 @@ class StateBackend:
             except BaseException as error:
                 failures.append(error)
         try:
-            self.ledger()
+            observe()
         except BaseException as error:
             failures.append(error)
         snapshot_storage = any(
