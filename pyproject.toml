@@ -50,10 +50,15 @@ python_version = "3.11"
 strict = true
 cache_dir = ".cache/mypy"
 # Check optional tensor code explicitly in the model environment.
-exclude = ["src/emend/backend\\.py$", "tests/test_backend\\.py$"]
+exclude = [
+    "src/emend/backend\\.py$",
+    "tests/test_backend\\.py$",
+    "src/emend/_snapshot_tensors\\.py$",
+    "tests/test_snapshot_tensors\\.py$",
+]
 
 [[tool.mypy.overrides]]
-module = "emend.backend"
+module = ["emend.backend", "emend._snapshot_tensors"]
 follow_imports = "skip"
 
 [[tool.mypy.overrides]]

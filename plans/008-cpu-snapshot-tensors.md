@@ -164,3 +164,37 @@ grouped-error cardinality and some text remain unbounded. A readable incomplete
 terminal cannot grant that retention gate. No model release, fresh assay,
 version-two, representation or learned-method eligibility follows from this
 CPU unit. Keep every scientific constant and historical failure unchanged.
+
+## Reviewed CPU result
+
+Coordinator v12 read both files end to end and independently verified their
+hashes and focused checks. The module contains 616 lines and 21,872 bytes,
+SHA-256 `a45649728e2ee77c41056cc93cc34e0efe04d01c9a6f6fcad3b48b3b7f94842a`.
+The tests contain 821 lines and 28,358 bytes,
+SHA-256 `ea175ecbe9c36d2a277c432d3273ce4cfc28ac8ab60bd211697ab298bdb6652e`.
+
+Independent review found and resolved callback reentry, premature source-lease
+settlement and overlapping storage ranges. A later review found that an
+exception whose `__str__` raises could prevent failure latching and permit
+acknowledgment retry. The worker reproduced that failure before correction.
+The corrected implementation records the primary error and failed state before
+rendering diagnostic text. New controls retain the original error, reject later
+readiness and preserve ordered cleanup failures.
+
+Coordinator verification passed all 50 focused CPU tests in 5.71 seconds,
+strict optional mypy, Ruff lint and formatting, AST and whitespace checks.
+Tests used actual pinned Cache and FLALayer objects with CUDA hidden and the
+registration-only Triton benchmark denial. Every test asserted zero benchmark
+calls and uninitialized CUDA. The first direct import attempt failed during
+collection because Triton found no active driver. That failure remains recorded.
+The final invocation emitted one pytest cache-plugin configuration warning and
+three pinned FLA CPU-fallback warnings.
+
+The coordinator extended the existing default mypy exclusions to the optional
+tensor module and test. Explicit strict checking in the pinned environment
+remains required. The focused test subprocess contains the import-time driver
+replacement. Combined-suite driver isolation is unverified.
+
+These checks establish CPU copy ownership and failure behavior. No canonical
+origin, CUDA ordering, lookup, backend integration, runtime fit or scientific
+eligibility follows. The unchanged 91-case backend suite was not repeated.
