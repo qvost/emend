@@ -15,7 +15,7 @@ The coordinator reviews evidence, integrates separate contributions and pushes v
 | Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Original attempt reached the resource deadline; partial evidence retained, task quality unresolved |
 | Execution recovery | Exact token execution under the unchanged assay limits | Eager/graph equality, private workspace ownership, complete costs and refreshed source evidence | [Long parity remains failed and the queue probe supplies no resource case](../docs/execution-recovery.md); complete CUDA gates and assay fit remain unresolved |
 | Exact snapshots | Reuse canonical revisions with independent scope storage | Causal demand, complete ownership and physical costs, independent recomputation and unchanged scientific gates | [Plan 006](006-exact-snapshot-reuse.md) scalar construction accepted; [Plan 008](008-cpu-snapshot-tensors.md) CPU copier passed review and 50 focused tests; canonical runtime integration remains pending |
-| Artifact encoding | Preserve exact artifact bytes within explicit stored and decoded limits | Bounded decoding, integrity rejection and a sealed-artifact roundtrip | [Plan 007](007-bounded-artifact-codec.md) passed independent review and focused checks; reader and writer integration remains pending |
+| Artifact encoding and storage | Preserve exact artifact bytes within explicit stored and decoded limits | Bounded decoding, integrity rejection, complete bounded inventory, no-overwrite publication and retained failure evidence | [Plan 007](007-bounded-artifact-codec.md) codec and [Plan 009](009-bounded-artifact-store.md) private store passed independent review and focused checks; caller integration remains pending |
 | Representation | Oracle correction capacity and usable gradients | Recurrent and convolution corrections, query fidelity and measured resource use | Pending usable task ability and a reviewed resource decision |
 | Learned comparison | Factual descriptors and joint, additive and pooled repairs | Matched observations and budgets, tuned replay comparison, complete workload costs | Pending representation and resource evidence |
 | Closeout | Reproducible commands and supported research conclusions | Improvement review, prose review, clean checks and remote milestone commits | Continuous |
@@ -135,6 +135,17 @@ checks. Review corrections cover callback reentry, source leases, storage range
 overlap and exceptions whose text conversion fails. This establishes no
 canonical origin or CUDA result. Runtime integration and every scientific gate
 remain unresolved.
+
+Plan 009 adds a private standard-library artifact store over the Plan 007 codec.
+It inventories declared exclusive roots through directory descriptors, bounds
+entries and bytes, reserves terminal storage before returning, and publishes
+without overwrite while charging staging and final coexistence. The one-shot
+terminal remains explicitly incomplete. Independent review found no blocker.
+The isolated worker and integrated root candidate each passed 37 focused tests,
+Ruff, formatting, strict mypy and whitespace checks. The store is not
+integrated into study or assay callers and proves no full runtime
+failure-retention cap or scientific admission. All scientific gates remain
+unresolved.
 
 ## Findings considered and rejected
 
