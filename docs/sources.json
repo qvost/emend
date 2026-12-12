@@ -1,5 +1,6 @@
 {
   "prepared_on": "2026-12-11",
+  "record_scope": "Historical source-inspection snapshot. Runtime evidence and current claim limits are recorded separately in docs/execution.md and plans/README.md.",
   "status": "source_inspected_runtime_unverified",
   "model": {
     "id": "linear-moe-hub/Gated-Deltanet-340M",

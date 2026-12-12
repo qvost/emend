@@ -2,7 +2,7 @@
 
 Prepare an experiment that tests whether a frozen recurrent LLM can revise its memory after several interacting record deletions at lower total cost than replay. Start with a small, licensed model and a replay oracle before training a repair operator.
 
-This research plan was prepared on 11 December 2026. Emend uses a Python research core and one private runtime per treatment under the [ownership contract](ownership.md). Implementation, dependency resolution, model execution, and training remain future work.
+This research plan was prepared on 11 December 2026. Emend now implements the Python source, replay runner, pinned inference backend and frozen assay under the [ownership contract](ownership.md). Bounded CUDA compatibility, continuation, storage and replay checks pass. Frozen task ability is under evaluation. Representation and learned repair remain gated on that result. See the [execution record](execution.md) for measured evidence.
 
 ## The first claim
 
@@ -29,8 +29,8 @@ First measure how well an oracle low-rank correction can preserve behavior. If t
 | Python research core | Accepted by the user. |
 | `linear-moe-hub/Gated-Deltanet-340M` | Model card declares Apache 2.0. Pinned to `c83bdada453cde56932f37be71338df22ca29b7d`. |
 | FLA implementation | MIT source pinned to `fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5`. |
-| Model loading and dependency compatibility | Not executed. The old checkpoint and current source need an explicit compatibility check. |
-| State ownership and gradients | Inspected in source. Runtime checks remain necessary. |
+| Model loading and dependency compatibility | Bounded CUDA loading and numerical checks pass with the resolved environment and inventoried conversion. |
+| State ownership and gradients | Complete state cloning, continuation and storage checks pass. Gradient checks remain pending. |
 | Repair quality, speed, training fit, and originality | Unestablished. |
 
 The checkpoint name says 340M. Its metadata records 399,531,296 parameters. Calculated BF16 weight storage is 799,062,592 bytes. Its complete batch-one cache has approximately 24.56 MiB of tensors. Neither number measures runtime peak memory. See the [backend investigation](research/model-backend.md) for evidence, exact layouts, mutation hazards, and dependency constraints.
@@ -52,8 +52,8 @@ Python gives the experiment access to the inspected model implementation, state 
 | [Backend investigation](research/model-backend.md) | Persistent state, cloning, kernel dispatch, and gradient paths. |
 | [Evaluation protocol](research/evaluation.md) | Token semantics, leakage controls, workloads, statistics, and a proposed pilot. |
 
-The repository currently contains research documents and interface declarations. The proposed runtime modules are not implemented.
+The interface sketch includes later descriptor and learned-method contracts. The implemented package supports sealed source revisions, `FullReplay` studies and the frozen assay. The [implementation status](../plans/README.md) records the tested scope.
 
 ## Unresolved
 
-The selected checkpoint is a base language model. Its ability to answer the proposed record tasks has not been measured. Exact dependency versions, GPU fit, numerical tolerances, descriptor sufficiency, and the training budget remain execution gates. Full methods for two previously discovered OpenReview threats remain inaccessible, as recorded in the prior-art investigation. No claim of universal originality is supported.
+The selected checkpoint is a base language model. Its record-task ability remains an open gate. The locked environment and bounded inference checks establish the tested backend path. Descriptor sufficiency, useful gradients and training fit remain unresolved. Full methods for two previously discovered OpenReview threats remain inaccessible, as recorded in the prior-art investigation. No claim of universal originality is supported.

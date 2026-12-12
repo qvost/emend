@@ -23,4 +23,4 @@
 | Representation ceiling | An offline diagnostic that compresses the true replay correction into the proposed correction format. It does not measure descriptor sufficiency. |
 | Whole workload | Original reading, preparation, all edit attempts, fallbacks, state copies, questions, and decoding. |
 
-Architecture uses the terms module, interface, depth, seam, adapter, leverage, and locality. An adapter changes behavior at an interface. The initial method adapters are replay and learned repair. A single selected model does not justify a general multi-backend framework.
+A method adapter proposes replay or correction values. The study runtime owns complete states and applies those proposals.
