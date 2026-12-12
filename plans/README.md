@@ -15,6 +15,7 @@ The coordinator reviews evidence, integrates separate contributions and pushes v
 | Assay | Frozen-model task ability on the planned 32 contexts | All cases reported, separate calibration and evaluation contexts | Original attempt reached the resource deadline; partial evidence retained, task quality unresolved |
 | Execution recovery | Exact token execution under the unchanged assay limits | Eager/graph equality, private workspace ownership, complete costs and refreshed source evidence | [Long parity remains failed and the queue probe supplies no resource case](../docs/execution-recovery.md); complete CUDA gates and assay fit remain unresolved |
 | Exact snapshots | Reuse canonical revisions with independent scope storage | Causal demand, complete ownership and physical costs, independent recomputation and unchanged scientific gates | [Plan 006](006-exact-snapshot-reuse.md) reviewed for contract and scalar construction only; no tensor implementation or runtime result |
+| Artifact encoding | Preserve exact artifact bytes within explicit stored and decoded limits | Bounded decoding, integrity rejection and a sealed-artifact roundtrip | [Plan 007](007-bounded-artifact-codec.md) passed independent review and focused checks; reader and writer integration remains pending |
 | Representation | Oracle correction capacity and usable gradients | Recurrent and convolution corrections, query fidelity and measured resource use | Pending usable task ability and a reviewed resource decision |
 | Learned comparison | Factual descriptors and joint, additive and pooled repairs | Matched observations and budgets, tuned replay comparison, complete workload costs | Pending representation and resource evidence |
 | Closeout | Reproducible commands and supported research conclusions | Improvement review, prose review, clean checks and remote milestone commits | Continuous |
@@ -113,6 +114,15 @@ The [policy review](reviews/execution-policy-v11.md) records those findings and
 the distinct exact snapshot direction. Plan 006 next permits compact contract
 and scalar construction with focused controls for those defects. No scientific
 gate passed.
+
+Plan 007 adds a private lossless byte codec with a versioned header, decoded
+length and SHA-256. It bounds output during decompression and rejects incomplete,
+trailing or corrupted streams. Independent review found no blocker. Coordinator
+checks passed all 85 focused tests, lint, formatting and strict typing. A sealed
+1,114,375-byte scalar report roundtripped exactly through a 15,046-byte envelope
+without changing the original file. Existing readers and writers still use
+their current formats. Complete future capacity and scientific gates remain
+unresolved.
 
 ## Findings considered and rejected
 
