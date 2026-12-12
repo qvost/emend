@@ -14,7 +14,7 @@ import os
 import random
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -1142,7 +1142,9 @@ _LEDGER_EXTENSION = (
 )
 
 
-def _validate_memory(value: object, *, require_graph: bool = False) -> None:
+def _validate_memory(
+    value: object, *, require_graph: bool = False, require_preparation: bool = False
+) -> None:
     """Accept old observations only when the entire graph extension is absent."""
     ledger = _object(value)
     completed = _int(ledger["input_tokens"])
@@ -1237,7 +1239,9 @@ def _validate_memory(value: object, *, require_graph: bool = False) -> None:
     if (event_attempted, event_completed) != (preparation_attempted, preparation):
         raise AssayAdmissionError("preparation events and token counts differ")
     if ledger["execution_policy"] == _GRAPH_POLICY and (
-        logical > 1 or ledger["workspace_imports"] or ledger["workspace_exports"]
+        require_preparation
+        or ledger["workspace_imports"]
+        or ledger["workspace_exports"]
     ):
         if len(events) != len(stages) or any(
             event["status"] != "completed" for event in events
@@ -1265,6 +1269,43 @@ def _validate_memory_snapshots(value: object, *, require_graph: bool = False) ->
                     _validate_memory_snapshots(child, require_graph=require_graph)
                     and exact
                 )
+        if item.get("stage") == "setup.replay" and "cost" in item:
+            memory = _object(item["cost"])["memory"]
+            if memory is not None:
+                _validate_memory(
+                    memory,
+                    require_graph=require_graph,
+                    require_preparation=_int(
+                        _object(memory).get("logical_input_tokens", 0)
+                    )
+                    > 1,
+                )
+        if "setup_attempts" in item and "teardown_cost" in item:
+            observed = tuple(_retained_memories(item))
+            for name in ("teardown_cost", "workload_plus_teardown"):
+                memory = _object(item[name])["memory"]
+                if memory is None or "preparation_events" not in _object(memory):
+                    continue
+                final = _object(memory)
+                for previous in observed:
+                    for counter in (
+                        "preparation_input_tokens",
+                        "preparation_attempted_input_tokens",
+                        "preparation_wall_ns",
+                        "preparation_reset_wall_ns",
+                    ):
+                        if counter in previous and _int(final[counter]) < _int(
+                            previous[counter]
+                        ):
+                            raise AssayAdmissionError(
+                                "final preparation accounting decreased"
+                            )
+                    if len(_array(final["preparation_events"])) < len(
+                        _array(previous.get("preparation_events", []))
+                    ):
+                        raise AssayAdmissionError(
+                            "final preparation events disappeared"
+                        )
         if not exact and "teardown_cost" in item:
             for name in ("teardown_cost", "workload_plus_teardown"):
                 if name in item:
@@ -1287,6 +1328,19 @@ def _validate_memory_snapshots(value: object, *, require_graph: bool = False) ->
                 _validate_memory_snapshots(child, require_graph=require_graph) and exact
             )
     return exact
+
+
+def _retained_memories(value: object) -> Iterator[dict[str, object]]:
+    if isinstance(value, dict):
+        for name, child in _object(value).items():
+            if name == "memory" or name.endswith("_ledger"):
+                if child is not None:
+                    yield _object(child)
+            else:
+                yield from _retained_memories(child)
+    elif isinstance(value, list):
+        for child in _array(value):
+            yield from _retained_memories(child)
 
 
 def _live_allocations(ledger: dict[str, object]) -> bool:

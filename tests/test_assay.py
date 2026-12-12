@@ -1144,6 +1144,8 @@ def test_inspection_rejects_preparation_reclassified_as_logical_inputs(
                 ):
                     item[field] = 0
                 item["preparation_events"] = []
+                item["workspace_imports"] = 0
+                item["workspace_exports"] = 0
             for child in item.values():
                 reclassify(child)
         elif isinstance(value, list):
@@ -1154,6 +1156,17 @@ def test_inspection_rejects_preparation_reclassified_as_logical_inputs(
     rewrite_first_treatment(report, payload)
     with pytest.raises(a.AssayAdmissionError, match="complete preparation"):
         a.inspect_report(report.artifacts)
+
+
+def test_multiple_eager_first_tokens_do_not_prove_graph_preparation() -> None:
+    weights = ScalarWeights(execution_pin())
+    scope = weights.scope()
+    scope.replay((1,))
+    scope.replay((1,))
+    scope.close()
+    memory = replace(scope.ledger(), execution_policy=a._GRAPH_POLICY)
+    assert memory.logical_input_tokens == 2 and not memory.preparation_events
+    a._validate_memory(json.loads(s._encode(memory)), require_graph=True)
 
 
 @pytest.mark.parametrize("publication_failure", [False, True])
@@ -1259,6 +1272,18 @@ def test_inspection_rejects_hash_valid_graph_accounting_tampering(
         damaged = copy.deepcopy(original)
         memory(damaged, target)["logical_input_tokens"] = 0
         reject(damaged)
+    damaged = copy.deepcopy(original)
+    final = memory(damaged)
+    final.update(
+        logical_input_tokens=final["input_tokens"],
+        logical_attempted_input_tokens=final["attempted_input_tokens"],
+        preparation_input_tokens=0,
+        preparation_attempted_input_tokens=0,
+        preparation_wall_ns=0,
+        preparation_reset_wall_ns=0,
+        preparation_events=[],
+    )
+    reject(damaged)
     for field in ("live_workspace_bytes", "live_graphs"):
         damaged = copy.deepcopy(original)
         memory(damaged)[field] = 1

@@ -158,12 +158,16 @@ The coordinator corrected the three findings in `fbcbc90`, integrated locally
 as `c24b616`. The original contribution is integrated locally as `c65698e`.
 The correction changes only `assay.py` and its focused tests.
 
-Graph observations with completed logical processing beyond the first eager
-token, or positive workspace imports or exports, now require all five completed
-preparation events. Their existing event sums require four preparation inputs.
-Empty and failed preparation prefixes remain readable. The scalar preparation
-double now processes the eager first token before preparation, as the backend
-does, and records no workspace import until preparation succeeds.
+Graph observations with positive workspace imports or exports now require all
+five completed preparation events. The same requirement applies when the first
+recorded setup replay processes more than one logical token. Repeated separate
+one-token replays can remain eager and do not prove preparation. Final teardown
+and combined observations cannot discard preparation counters, durations or
+events retained earlier in that scope. The event sums require four preparation
+inputs when preparation completes. Empty and failed prefixes remain readable.
+The scalar preparation double processes the eager first token before
+preparation, as the backend does, and records no workspace import until
+preparation succeeds.
 
 The reader reconciles each scope's exactness across its retained snapshots.
 Teardown and combined snapshots cannot claim exactness after an inexact
@@ -190,3 +194,13 @@ AST inspection confirmed all 28 producer and consumer fields match in order.
 The original failed assay remained readable and its three pinned hashes were
 unchanged. Exact receipts are under `.cache/coordinator/integration-v6-001/`.
 These checks establish no new model, GPU, task-quality or performance result.
+
+The coordinator narrowed the preparation proof after checking repeated
+one-token replays. The focused run exposed two interrupted-preparation reports
+whose error rows share the replay stage name. The reader now applies the
+operation check only to rows with a cost record. All 136 study/assay CPU cases
+then passed in 173.82 seconds with model imports blocked. Ruff, formatting,
+strict core and optional typing, whitespace checks and original-report
+inspection passed. The three historical hashes remain unchanged. Receipts are
+under `.cache/coordinator/integration-v6-003/`. Backend source and tests were
+unchanged, so their 49-case receipt above still applies.
