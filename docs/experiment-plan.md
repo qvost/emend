@@ -2,7 +2,7 @@
 
 Establish a trustworthy replay and state interface before fitting a repair operator. Advance only when the preceding gate supplies evidence.
 
-This is the future implementation order. The repository currently contains preparation artifacts, with no executed model experiment.
+This document records the gate order. The source, replay runner and pinned backend are implemented. Bounded CUDA continuation, storage and replay smoke checks have passed. Frozen task ability, representation and learned comparisons remain unresolved. See [milestone status](../plans/README.md) and [execution evidence](execution.md) for actual results.
 
 ## Confirm the environment and model
 

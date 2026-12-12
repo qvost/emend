@@ -2,7 +2,7 @@
 
 The user selected one private runtime to own all states for each experiment run. Apply that choice independently to every method treatment. A replay treatment and a learned treatment share token fixtures and immutable weights where appropriate, but never mutable state storage.
 
-This is a preparation contract. No model or lifetime implementation has run. It refines the [approved experiment-first architecture](architecture.md) and the [declaration sketch](../sketch/contracts.pyi).
+The source and replay implementation follow this contract. CPU fault checks and bounded CUDA continuation and branch checks have passed. Learned corrections and training lifetimes remain unimplemented. This contract refines the [approved experiment-first architecture](architecture.md) and the [declaration sketch](../sketch/contracts.pyi). See [execution evidence](execution.md) for scope and limits.
 
 ## One owner, separate responsibilities
 
@@ -20,11 +20,11 @@ The private treatment runtime in `study.py` decides when complete states become 
 | Partial backend allocations | Registered in the runtime's backend scope before fallible work. Failure before a handle returns must not leave them untracked. |
 | Method parameters and unreturned predictor temporaries | Adapter. Its idempotent close releases its resources, never complete runtime states. |
 
-This changes ownership at the existing private seam. It adds no public session or generic memory framework. Depth and leverage come from one lifetime policy serving every adapter. Locality keeps acceptance, rollback, cleanup, and their memory cost together.
+The private runtime applies one lifetime policy to acceptance, rollback and cleanup. Method adapters use that policy through the existing private interface.
 
 ## Deletion transaction
 
-The runtime first validates the request against the current accepted revision. A no-op keeps the same state and still charges admission work. Other requests follow this proposed flow:
+The runtime first validates the request against the current accepted revision. A no-op keeps the same state and still charges admission work. Other requests follow this flow:
 
 ```mermaid
 flowchart TD

@@ -2,17 +2,17 @@
 
 Use an experiment-first runner for the first scientific result. Keep tensor ownership and edit acceptance inside a private runtime rather than exposing an interactive session to callers yet.
 
-Everything here is proposed. The selected backend was inspected in source, not executed. The [contract sketch](../sketch/contracts.pyi) contains declarations only.
+The source, replay runner and pinned inference backend are implemented. Bounded CUDA checks and a replay smoke have passed. Frozen task ability remains unresolved. Learned repair and training below remain proposals. See [execution evidence](execution.md) and [milestone status](../plans/README.md) for the tested scope. The [contract sketch](../sketch/contracts.pyi) records the broader intended interface.
 
 ## Problem
 
 The experiment must distinguish useful state repair from replay, stronger observations, extra computation, and evaluator leakage. Its hardest invariants are complete state ownership, valid descriptors after repeated edits, independent questions, and identical retained-token semantics. A small interface should make those rules apply to every treatment.
 
-Emend starts with one recurrent-model experiment and no existing runtime implementation.
+Emend implements one recurrent-model experiment. Representation and learned-method gates depend on usable frozen task quality.
 
 ## Usage first
 
-The names below are proposed imports from a future package. Token records and questions are already tokenized fixtures. The example does not run today.
+This example includes the proposed `LearnedJoint` method, which is not implemented. The existing package supports `FullReplay` through the same source and workload interface. Token records and questions are already tokenized fixtures.
 
 ```python
 from emend import (
@@ -45,7 +45,7 @@ Expected answers and replay teachers belong to `StudyPlan.evaluation`, which is 
 
 ## Module map
 
-These are proposed modules for the future Python package. They are not implemented yet.
+`context.py`, replay methods, inference state storage and the study runner are implemented. The table also records later descriptor, correction and training responsibilities.
 
 | Module | Knowledge it owns | Interface and depth |
 | --- | --- | --- |
@@ -67,7 +67,7 @@ flowchart TD
 
 ## Current backend path
 
-The [pinned GatedDeltaNet layer](https://github.com/fla-org/flash-linear-attention/blob/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/layers/gated_deltanet.py) reads a layer cache, computes query, key, and value convolution outputs, advances the recurrent matrix, and updates the cache. This is source behavior, not an observed runtime trace.
+The [pinned GatedDeltaNet layer](https://github.com/fla-org/flash-linear-attention/blob/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/layers/gated_deltanet.py) reads a layer cache, computes query, key, and value convolution outputs, advances the recurrent matrix, and updates the cache. Bounded runtime continuation checks cover the implemented inference path.
 
 The chosen checkpoint has 24 layers. Every layer needs its FP32 recurrent matrix, three convolution buffers, and token count. The [cache implementation](https://github.com/fla-org/flash-linear-attention/blob/fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5/fla/models/cache_utils.py) does not make legacy conversion a deep copy. Single-token convolution inference can mutate its input buffer. The backend must allocate fresh cache objects and recursively clone all tensor fields for a query branch. A frozen dataclass around tensor references does not make those tensors immutable.
 
@@ -117,4 +117,4 @@ One runtime concentrates acceptance, query isolation, measurement, and oracle se
 
 Keep the original state and descriptors to maintain valid cumulative inputs, accepting their memory cost. Accept approximate corrections and explicit fallback. Keep the first runner synchronous and batch one. Defer public sessions, server protocols, SDKs, concurrency, and additional model families.
 
-After separate implementation authorization, begin with the replay-only retained-token path and complete-state ownership checks. Descriptor sufficiency, useful gradients, resource fit, and an advantage over simple baselines remain experimental questions.
+The replay path and bounded ownership checks are complete. Establish frozen task quality before representation or learning work. Descriptor sufficiency, useful gradients, training resource fit, and an advantage over simple baselines remain experimental questions.
