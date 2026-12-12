@@ -582,9 +582,26 @@ class _TokenGraph:
 
     def _capture(self) -> None:
         self.graph = torch.cuda.CUDAGraph()  # type: ignore[no-untyped-call]
-        with torch.no_grad(), torch.cuda.graph(self.graph, stream=self.stream):
-            self._body()
         assert self.stream is not None
+        failures: list[BaseException] = []
+        try:
+            # Torch's graph context skips stream restoration if capture_end fails.
+            # Keep an outer stream context and preserve the body error separately.
+            with torch.no_grad(), torch.cuda.stream(self.stream):
+                try:
+                    with torch.cuda.graph(self.graph, stream=self.stream):
+                        try:
+                            self._body()
+                        except BaseException as error:
+                            failures.append(error)
+                except BaseException as error:
+                    failures.append(error)
+        except BaseException as error:
+            failures.append(error)
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup("Graph capture and cleanup failed", failures)
         self.stream.synchronize()
         self.pool = self.graph.pool()  # type: ignore[no-untyped-call]
 

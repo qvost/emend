@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib.metadata
 import json
 from collections.abc import Iterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal, Never
@@ -1264,5 +1264,79 @@ def test_actual_capture_body_failure_keeps_graph_registered_until_reset(
     assert ledger.preparation_events[-1]["status"] == "attempted"
     assert not ledger.token_counts_exact and ledger.partial_reason
     assert ledger.live_workspace_bytes == ledger.live_graphs == 0
+    scope.close()
+    weights.close()
+
+
+@pytest.mark.parametrize("failure", ["begin", "body", "interrupt", "restore"])
+def test_actual_graph_context_preserves_capture_errors_and_restores_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    weights = GraphWeights()
+    scope = _graph_scope(weights)
+    workspace = _TokenGraph(scope)
+    capture_stream, original_stream = _HostStream(), _HostStream()
+    workspace.stream = capture_stream  # type: ignore[assignment]
+    current = original_stream
+    primary: BaseException = (
+        KeyboardInterrupt() if failure == "interrupt" else RuntimeError("Capture body")
+    )
+    begin_error = RuntimeError("Capture begin")
+    end_error = RuntimeError("Capture end")
+    restore_error = RuntimeError("Stream restore")
+    calls: list[str] = []
+
+    @contextmanager
+    def select_stream(selected: _HostStream) -> Iterator[None]:
+        nonlocal current
+        previous = current
+        current = selected
+        try:
+            yield
+        finally:
+            current = previous
+            calls.append("restore")
+            if failure == "restore" and previous is original_stream:
+                raise restore_error
+
+    class CaptureGraph:
+        def capture_begin(self, **kwargs: object) -> None:
+            calls.append("begin")
+            if failure == "begin":
+                raise begin_error
+
+        def capture_end(self) -> None:
+            calls.append("end")
+            raise end_error
+
+    def fail_body() -> Never:
+        calls.append("body")
+        raise primary
+
+    monkeypatch.setattr(torch.cuda.graph, "default_capture_stream", capture_stream)
+    monkeypatch.setattr(torch.cuda, "stream", select_stream)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", CaptureGraph)
+    monkeypatch.setattr(workspace, "_body", fail_body)
+    with pytest.raises(
+        RuntimeError if failure == "begin" else BaseExceptionGroup
+    ) as caught:
+        workspace._capture()
+    expected = (
+        (begin_error,)
+        if failure == "begin"
+        else (primary, end_error, restore_error)
+        if failure == "restore"
+        else (primary, end_error)
+    )
+    assert tuple(_leaves(caught.value)) == expected
+    assert current is original_stream
+    assert calls == (
+        ["begin", "restore"]
+        if failure == "begin"
+        else ["begin", "body", "end", "restore"]
+    )
     scope.close()
     weights.close()
