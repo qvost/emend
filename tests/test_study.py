@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib.abc
 import json
+import sys
 import time
 from collections import Counter
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -26,11 +27,46 @@ from emend import (
     Workload,
 )
 from emend import study as s
+from emend._artifact_store import ArtifactStore
 from emend._replay_origin import ReplayOrigin, token_digest
+from emend._study_artifacts import (
+    STUDY_DECODED_LIMIT,
+    STUDY_INDEX_SCHEMA,
+    read_study_artifacts,
+)
 from emend.context import Revision, RevisionId, SourceId
 from emend.methods import FullReplay, _BoundReplay, _ReplayProposal
 
 _EMPTY_WORKLOAD = Workload(())
+
+
+def report_bytes(index: Path) -> bytes:
+    return read_study_artifacts(
+        index, stored_limit=2_000_000, decoded_limit=STUDY_DECODED_LIMIT
+    ).report
+
+
+@pytest.fixture(autouse=True)
+def block_scientific_imports() -> Iterator[None]:
+    class NoScientificRuntime(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname: str, path: object, target: object = None) -> None:
+            if fullname == "emend.backend" or fullname.split(".")[0] in {
+                "torch",
+                "fla",
+                "triton",
+                "tokenizers",
+                "transformers",
+                "safetensors",
+                "numpy",
+            }:
+                raise AssertionError("optional scientific runtime import")
+
+    guard = NoScientificRuntime()
+    sys.meta_path.insert(0, guard)
+    try:
+        yield
+    finally:
+        sys.meta_path.remove(guard)
 
 
 class Fault(Exception):
@@ -546,10 +582,7 @@ def test_report_failures_preserve_actual_and_skip(
     assert t.teardown_complete and not t.workload_complete
     assert report.failed_treatments == 1 and weights.closed
     assert all(state.released for state in weights.scopes[0].states)
-    assert (
-        "SECRET_VALUE"
-        not in (plan_for(tmp_path, source).output / "report.json").read_text()
-    )
+    assert "SECRET_VALUE" not in report_bytes(report.artifacts).decode("ascii")
 
 
 def test_report_postadoption_failure_preserves_new_revision(
@@ -612,11 +645,21 @@ def test_report_duplicate_methods_artifact_roundtrip_and_cost(
         assert treatment.teardown_cost.memory is not None
         assert treatment.teardown_cost.memory.live_states == 0
     index = json.loads(report.artifacts.read_text())
+    assert index["schema_version"] == STUDY_INDEX_SCHEMA
+    assert index["publication_boundary"] == "payloads-and-index"
+    assert not (report.artifacts.parent / "report.json").exists()
+    verified = read_study_artifacts(
+        report.artifacts, stored_limit=2_000_000, decoded_limit=STUDY_DECODED_LIMIT
+    )
+    assert verified.report == s._encode(report)
+    assert verified.execution == s._attest(
+        weights, plan_for(tmp_path, source, workload).execution
+    )
     for item in index["files"]:
         payload = (report.artifacts.parent / item["path"]).read_bytes()
         assert item["bytes"] == len(payload)
         assert item["sha256"] == hashlib.sha256(payload).hexdigest()
-    stored = json.loads((report.artifacts.parent / "report.json").read_text())
+    stored = json.loads(report_bytes(report.artifacts).decode("ascii"))
     assert stored == s._scalar(report)
     manifest = (report.artifacts.parent / "manifest.json").read_bytes()
     assert hashlib.sha256(manifest).hexdigest() == report.manifest
@@ -837,6 +880,7 @@ def test_report_refused_artifact_size_and_write_failure(
         plan, resources=replace(plan.resources, retained_artifact_bytes=13000)
     )
     weights = Weights(source)
+    monkeypatch.setattr(s, "STUDY_DECODED_LIMIT", 64)
     with pytest.raises(s.StudyArtifactError) as caught:
         run(monkeypatch, tmp_path, source, workload, weights, plan=plan)
     assert caught.value.report.status == "failed" and weights.closed
@@ -844,23 +888,16 @@ def test_report_refused_artifact_size_and_write_failure(
     second = replace(
         plan_for(tmp_path, source), output=tmp_path / "artifacts" / "write-fails"
     )
-    original = Path.open
+    original = ArtifactStore.publish_raw
 
-    @contextmanager
     def broken(
-        path: Path,
-        mode: str = "r",
-        buffering: int = -1,
-        encoding: str | None = None,
-        errors: str | None = None,
-        newline: str | None = None,
-    ) -> Iterator[object]:
-        if path.name == "index.json":
+        store: ArtifactStore, name: str, payload: bytes, *, stored_limit: int
+    ) -> object:
+        if name == "index.json":
             raise OSError("no write")
-        with original(path, mode, buffering, encoding, errors, newline) as stream:
-            yield stream
+        return original(store, name, payload, stored_limit=stored_limit)
 
-    monkeypatch.setattr(Path, "open", broken)
+    monkeypatch.setattr(ArtifactStore, "publish_raw", broken)
     with pytest.raises(s.StudyArtifactError) as caught:
         run(monkeypatch, tmp_path, source, workload, Weights(source), plan=second)
     assert caught.value.report.primary_error is not None
@@ -1277,7 +1314,7 @@ def test_timer_helper_fault_preserves_answers_and_all_cleanup(
     assert all(state.released for state in weights.scopes[0].states)
     assert weights.closed and len(report.shared_teardown_attempts) == 1
     assert report.status == "failed" and report.artifacts.is_file()
-    assert "SECRET_VALUE" not in (report.artifacts.parent / "report.json").read_text()
+    assert "SECRET_VALUE" not in report_bytes(report.artifacts).decode("ascii")
     if persistent:
         assert report.evaluation_overhead.coverage == "unmeasured"
         assert report.publication_cost.coverage == "unmeasured"
@@ -1465,7 +1502,7 @@ def test_preparation_persistence_copy_and_aggregate_cap(
     assert closed is not None and closed.live_workspace_bytes == closed.live_graphs == 0
     assert closed.workspace_imports == closed.workspace_exports == 0
     assert treatment.workload_plus_teardown.input_tokens == 10
-    stored = json.loads((report.artifacts.parent / "report.json").read_bytes())
+    stored = json.loads(report_bytes(report.artifacts))
     assert stored["treatments"][0]["workload_cost"]["memory"] == s._scalar(memory)
     events[0]["status"] = "attempted"
     assert memory.preparation_events[0]["status"] == "completed"
@@ -1544,7 +1581,7 @@ def test_partial_preparation_failure_retains_counts_and_events(
         == memory.logical_input_tokens + memory.preparation_input_tokens
     )
     assert (memory.input_tokens == memory.attempted_input_tokens) is reset_failure
-    stored = json.loads((report.artifacts.parent / "report.json").read_bytes())
+    stored = json.loads(report_bytes(report.artifacts))
     assert stored["treatments"][0]["teardown_cost"]["memory"] == s._scalar(memory)
 
 
@@ -1836,7 +1873,7 @@ def test_canonical_origin_execute_study_binds_raw_attestation_without_artifacts(
         bound.append(origin)
 
     def publish(
-        output: Path,
+        store: ArtifactStore,
         manifest: bytes,
         provenance: bytes | None,
         report: s.StudyReport,
@@ -1848,7 +1885,6 @@ def test_canonical_origin_execute_study_binds_raw_attestation_without_artifacts(
     monkeypatch.setattr(Scope, "bind_origin", capture_bind)
     monkeypatch.setattr(s, "_load_weights", lambda _: weights)
     monkeypatch.setattr(s, "_publish", publish)
-    monkeypatch.setattr(Path, "mkdir", lambda *args, **kwargs: None)
     if borrowed:
         report = s._run_study_with_weights(
             source=source,
@@ -1886,4 +1922,313 @@ def test_canonical_origin_execute_study_binds_raw_attestation_without_artifacts(
     assert all(
         state.origin is None for scope in weights.scopes for state in scope.states
     )
-    assert not plan.output.exists()
+    assert {p.name for p in plan.output.iterdir()} == {".emend-terminal.json"}
+
+
+@pytest.mark.parametrize("borrowed", [False, True])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "symlink",
+        "leaf-symlink",
+        "capacity",
+        "fallocate",
+        "fsync",
+        "traversal-open",
+        "traversal-close",
+    ],
+)
+def test_store_reservation_precedes_load_and_borrowed_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source: SealedSource,
+    borrowed: bool,
+    fault: str,
+) -> None:
+    import os
+
+    from emend._artifact_store import ArtifactStoreError
+
+    plan = plan_for(tmp_path, source)
+    weights = Weights(source)
+    attestation = s._attest(weights, plan.execution)
+    plan.output.parent.mkdir(parents=True)
+    if fault == "symlink":
+        real = tmp_path / "real"
+        real.mkdir()
+        alias = plan.output.parent / "alias"
+        alias.symlink_to(real, target_is_directory=True)
+        plan = replace(plan, output=alias / "run", artifact_root=tmp_path)
+    elif fault == "leaf-symlink":
+        plan.output.symlink_to(plan.output.parent / "missing")
+    elif fault == "capacity":
+        monkeypatch.setattr(s, "STUDY_TERMINAL_BYTES", 8)
+
+    def fail(*args: object, **kwargs: object) -> object:
+        raise OSError("reservation")
+
+    if fault == "fallocate":
+        monkeypatch.setattr(os, "posix_fallocate", fail)
+    elif fault == "fsync":
+        monkeypatch.setattr(os, "fsync", fail)
+    elif fault == "traversal-open":
+        original_open = os.open
+
+        def open_fd(
+            name: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+        ) -> int:
+            if name == plan.output.parent.name:
+                raise OSError("traversal")
+            return original_open(name, flags, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "open", open_fd)
+    elif fault == "traversal-close":
+        original_close = os.close
+
+        def close_fd(fd: int) -> None:
+            original_close(fd)
+            raise OSError("traversal-close")
+
+        monkeypatch.setattr(os, "close", close_fd)
+    monkeypatch.setattr(
+        s, "_load_weights", lambda _: pytest.fail("reservation loaded weights")
+    )
+    with pytest.raises((s.StudyAdmissionError, ArtifactStoreError)):
+        if borrowed:
+            s._run_study_with_weights(
+                source=source,
+                workload=_EMPTY_WORKLOAD,
+                plan=plan,
+                methods=(FullReplay(),),
+                weights=weights,
+                attestation=attestation,
+            )
+        else:
+            s.run_study(
+                source=source,
+                workload=_EMPTY_WORKLOAD,
+                plan=plan,
+                methods=(FullReplay(),),
+            )
+    assert not weights.scopes and not weights.closed
+
+
+def test_production_encoded_publication_relief_and_canonical_manifest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: SealedSource,
+) -> None:
+    # A repetitive scalar report exceeds the local allowance before encoding.
+    plan = plan_for(tmp_path, source)
+    plan = replace(
+        plan, resources=replace(plan.resources, retained_artifact_bytes=25_000)
+    )
+    original = s._evaluate
+
+    def evaluate(
+        treatments: tuple[s._TreatmentResult, ...], plan: s.StudyPlan
+    ) -> tuple[tuple[s._TreatmentResult, ...], s._QuestionCounts]:
+        updated, counts = original(treatments, plan)
+        return tuple(
+            replace(
+                t,
+                workload_cost=replace(
+                    t.workload_cost, reason="repeated scalar evidence " * 6000
+                ),
+            )
+            for t in updated
+        ), counts
+
+    monkeypatch.setattr(s, "_evaluate", evaluate)
+    output, manifest = s._admit(source, _EMPTY_WORKLOAD, plan, (FullReplay(),))
+    report = run(monkeypatch, tmp_path, source, _EMPTY_WORKLOAD, plan=plan)
+    result = read_study_artifacts(
+        report.artifacts, stored_limit=25_000, decoded_limit=STUDY_DECODED_LIMIT
+    )
+    assert len(result.report) + len(result.manifest) > 25_000
+    assert result.report == s._encode(report)
+    assert result.manifest == s._encode(
+        {
+            "resolved_plan": json.loads(manifest),
+            "execution_evidence_digest": hashlib.sha256(
+                result.execution or b""
+            ).hexdigest(),
+        }
+    )
+    assert report.artifacts == output / "index.json"
+    assert (
+        sum(f.stored.bytes for f in result.files) + report.artifacts.stat().st_size
+        < 25_000
+    )
+    assert not (output / "report.json").exists()
+
+
+@pytest.mark.parametrize("fault", ["report", "index", "scan", "terminal", "close"])
+def test_publication_faults_preserve_runtime_timer_and_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source: SealedSource,
+    fault: str,
+) -> None:
+    weights = Weights(source, ({"answer": PartialAnswer("device")},))
+    workload = Workload((Ask(source.base, Query("q", (3,), 2)),))
+    original_finish = s._finish
+
+    def finish(
+        mark: s._Mark,
+        window: str,
+        backend: s._StateBackend | None = None,
+        *,
+        partial: bool = False,
+    ) -> s.RuntimeCost:
+        if window == "publication-through-static-artifacts":
+            raise Fault("publication-timer")
+        return original_finish(mark, window, backend, partial=partial)
+
+    monkeypatch.setattr(s, "_finish", finish)
+    original_raw = ArtifactStore.publish_raw
+    original_publish = ArtifactStore.publish
+    original_close = ArtifactStore.close
+    calls: list[str] = []
+    primary = Fault("publication-primary")
+    terminal_error = Fault("terminal-error")
+    close_error = Fault("close-error")
+
+    def raw(
+        store: ArtifactStore, name: str, payload: bytes, *, stored_limit: int
+    ) -> object:
+        if name == "index.json" and fault in ("index", "terminal"):
+            raise primary
+        return original_raw(store, name, payload, stored_limit=stored_limit)
+
+    def publish(
+        store: ArtifactStore,
+        name: str,
+        payload: bytes,
+        *,
+        stored_limit: int,
+        decoded_limit: int,
+    ) -> object:
+        if fault == "report":
+            raise primary
+        return original_publish(
+            store, name, payload, stored_limit=stored_limit, decoded_limit=decoded_limit
+        )
+
+    original_inventory = ArtifactStore.inventory
+
+    def inventory(store: ArtifactStore) -> object:
+        if fault == "scan":
+            raise primary
+        return original_inventory(store)
+
+    original_terminal = ArtifactStore.terminal
+
+    def terminal(store: ArtifactStore, reason: object) -> object:
+        calls.append("terminal")
+        if fault == "terminal":
+            raise terminal_error
+        return original_terminal(store, reason)  # type: ignore[arg-type]
+
+    def close(store: ArtifactStore) -> None:
+        calls.append("close")
+        original_close(store)
+        raise BaseExceptionGroup("close leaves", [close_error, KeyboardInterrupt()])
+
+    monkeypatch.setattr(ArtifactStore, "publish_raw", raw)
+    monkeypatch.setattr(ArtifactStore, "publish", publish)
+    monkeypatch.setattr(ArtifactStore, "inventory", inventory)
+    monkeypatch.setattr(ArtifactStore, "terminal", terminal)
+    monkeypatch.setattr(ArtifactStore, "close", close)
+    with pytest.raises(s.StudyArtifactError) as caught:
+        run(monkeypatch, tmp_path, source, workload, weights)
+    report = caught.value.report
+    assert report.primary_error is not None and report.primary_error.kind == "device"
+    kinds = [e.kind for e in report.cleanup_errors]
+    assert "publication-timer" in kinds
+    if fault != "close":
+        assert kinds.index("publication-timer") < kinds.index("publication-primary")
+    if fault == "terminal":
+        assert (
+            kinds.index("publication-primary")
+            < kinds.index("terminal-error")
+            < kinds.index("close-error")
+        )
+    assert kinds[-2:] == ["close-error", "interrupted"]
+    assert calls == (["close"] if fault == "close" else ["terminal", "close"])
+    assert report.treatments[0].events[0].answer is not None
+    assert report.treatments[0].events[0].answer.tokens == (91,)
+    assert report.status == "failed" and weights.closed
+    if fault == "close":
+        result = read_study_artifacts(
+            report.artifacts, stored_limit=2_000_000, decoded_limit=STUDY_DECODED_LIMIT
+        )
+        assert result.index_schema == STUDY_INDEX_SCHEMA
+        assert (
+            report.artifacts.parent / ".emend-terminal.json"
+        ).read_bytes() == b" " * 1024
+    else:
+        assert not report.artifacts.exists()
+
+
+def test_oversized_group_preserves_every_leaf_partial_id_and_incomplete_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source: SealedSource,
+) -> None:
+    leaves = [PartialAnswer("device"), *(Fault(f"leaf-{i}") for i in range(200))]
+    weights = Weights(
+        source, ({"answer": BaseExceptionGroup("large failure", leaves)},)
+    )
+    monkeypatch.setattr(s, "STUDY_DECODED_LIMIT", 4096)
+    workload = Workload((Ask(source.base, Query("q", (3,), 2)),))
+    with pytest.raises(s.StudyArtifactError) as caught:
+        run(monkeypatch, tmp_path, source, workload, weights)
+    report = caught.value.report
+    event = report.treatments[0].events[0]
+    assert event.error is not None and event.error.kind == "device"
+    assert [e.kind for e in event.cleanup_errors] == [f"leaf-{i}" for i in range(200)]
+    assert event.answer is not None and event.answer.tokens == (91,)
+    assert len(s._encode(report)) > 4096 and report.status == "failed"
+    terminal = json.loads(
+        (report.artifacts.parent / ".emend-terminal.json").read_bytes()
+    )
+    assert terminal["evidence_complete"] is False
+    assert (
+        terminal["current_inventory_complete"] is False
+        and terminal["failure_cap_proven"] is False
+    )
+    assert (
+        not report.artifacts.exists()
+        and not (report.artifacts.parent / "report.emend").exists()
+    )
+
+
+def test_store_closes_when_report_assembly_exits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: SealedSource
+) -> None:
+    weights = Weights(source)
+    primary = KeyboardInterrupt()
+
+    def fail(*args: object, **kwargs: object) -> object:
+        raise primary
+
+    monkeypatch.setattr(s, "_evaluate", fail)
+    real_close = ArtifactStore.close
+    closed: list[ArtifactStore] = []
+
+    def close(store: ArtifactStore) -> None:
+        closed.append(store)
+        real_close(store)
+
+    monkeypatch.setattr(ArtifactStore, "close", close)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        run(monkeypatch, tmp_path, source, _EMPTY_WORKLOAD, weights)
+    assert caught.value is primary and weights.closed
+    assert len(closed) == 1 and closed[0]._closed
+    assert (
+        json.loads(
+            (tmp_path / "artifacts" / "run" / ".emend-terminal.json").read_bytes()
+        )["reason"]
+        == "interrupted"
+    )

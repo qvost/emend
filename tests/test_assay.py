@@ -4,21 +4,28 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib.abc
 import json
 import re
 import runpy
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
 
+from emend import _artifact_codec as codec
 from emend import assay as a
 from emend import study as s
 from emend._replay_origin import ReplayOrigin, token_digest
+from emend._study_artifacts import (
+    STUDY_DECODED_LIMIT,
+    STUDY_INDEX_SCHEMA,
+    read_study_artifacts,
+)
 from emend.context import (
     Ask,
     Delete,
@@ -28,6 +35,29 @@ from emend.context import (
     RevisionId,
     TokenizationPin,
 )
+
+
+@pytest.fixture(autouse=True)
+def block_scientific_imports() -> Iterator[None]:
+    class NoScientificRuntime(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname: str, path: object, target: object = None) -> None:
+            if fullname == "emend.backend" or fullname.split(".")[0] in {
+                "torch",
+                "fla",
+                "triton",
+                "tokenizers",
+                "transformers",
+                "safetensors",
+                "numpy",
+            }:
+                raise AssertionError("optional scientific runtime import")
+
+    guard = NoScientificRuntime()
+    sys.meta_path.insert(0, guard)
+    try:
+        yield
+    finally:
+        sys.meta_path.remove(guard)
 
 
 class ToyTokenizer:
@@ -1084,6 +1114,38 @@ def rehash_index(path: Path) -> None:
     path.write_bytes(s._encode(index))
 
 
+def read_child(index: Path) -> dict[str, object]:
+    return a._object(
+        json.loads(
+            read_study_artifacts(
+                index, stored_limit=a.ARTIFACT_CAP, decoded_limit=STUDY_DECODED_LIMIT
+            ).report
+        )
+    )
+
+
+def write_child(index: Path, child: dict[str, object]) -> None:
+    contents = json.loads(index.read_bytes())
+    payload = s._encode(child)
+    encoded = contents["schema_version"] == STUDY_INDEX_SCHEMA
+    name = "report.emend" if encoded else "report.json"
+    data = (
+        codec.encode_artifact(
+            payload, stored_limit=a.ARTIFACT_CAP, decoded_limit=STUDY_DECODED_LIMIT
+        )
+        if encoded
+        else payload
+    )
+    (index.parent / name).write_bytes(data)
+    if encoded:
+        next(item for item in contents["files"] if item["path"] == name)["decoded"] = {
+            "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+        index.write_bytes(s._encode(contents))
+    rehash_index(index)
+
+
 def preparation_scope(
     monkeypatch: pytest.MonkeyPatch,
     weights: ScalarWeights,
@@ -1185,11 +1247,9 @@ def rewrite_first_treatment(report: a.AssayReport, payload: dict[str, object]) -
     result = a._object(a._array(payload["schedules"])[0])
     if result["child_index"] is not None:
         child_index = Path(a._text(result["child_index"]))
-        child_path = child_index.parent / "report.json"
-        child = a._object(json.loads(child_path.read_bytes()))
+        child = read_child(child_index)
         child["treatments"] = [result["treatment"]]
-        child_path.write_bytes(s._encode(child))
-        rehash_index(child_index)
+        write_child(child_index, child)
     (report.artifacts.parent / "report.json").write_bytes(s._encode(payload))
     rehash_index(report.artifacts)
 
@@ -1412,7 +1472,7 @@ def test_inspection_rejects_hash_valid_graph_accounting_tampering(
         damaged = copy.deepcopy(original)
         memory(damaged, "workload_plus_teardown")[field] = 1
         reject(damaged)
-    for field, invalid in (
+    invalid_cases: tuple[tuple[str, object], ...] = (
         ("logical_input_tokens", 0),
         ("logical_attempted_input_tokens", 0),
         ("preparation_input_tokens", 3),
@@ -1422,9 +1482,10 @@ def test_inspection_rejects_hash_valid_graph_accounting_tampering(
         ("graph_intermediate_accounting", ""),
         ("preparation_wall_ns", 9),
         ("preparation_reset_wall_ns", 11),
-    ):
+    )
+    for field, bad_value in invalid_cases:
         damaged = copy.deepcopy(original)
-        memory(damaged)[field] = invalid
+        memory(damaged)[field] = bad_value
         reject(damaged)
     for damage in (
         "order",
@@ -1652,7 +1713,10 @@ def test_preparation_charges_remaining_global_allowance_and_report_growth(
         entry = a._object(raw)
         path = report.artifacts.parent / a._text(entry["path"])
         used += path.stat().st_size
-        measure(json.loads(path.read_bytes()))
+        if path.name == "report.emend":
+            measure(read_child(path.parent / "index.json"))
+        elif path.name != ".emend-terminal.json":
+            measure(json.loads(path.read_bytes()))
     prepared, evidence = a.read_prepared_assay(manifest)
     prerequisites = evidence.path.stat().st_size + sum(
         entry.bytes for entry in evidence.artifacts
@@ -1698,11 +1762,9 @@ def test_inspection_recomputes_integrity_after_hash_valid_rewrite(
     else:
         treatment["final_revision"] = "f" * 64
     child_index = Path(result["child_index"])
-    child_path = child_index.parent / "report.json"
-    child = json.loads(child_path.read_bytes())
-    child["treatments"][0] = treatment
-    child_path.write_bytes(s._encode(child))
-    rehash_index(child_index)
+    child = read_child(child_index)
+    a._array(child["treatments"])[0] = treatment
+    write_child(child_index, child)
     (report.artifacts.parent / "report.json").write_bytes(s._encode(payload))
     rehash_index(report.artifacts)
     with pytest.raises(a.AssayAdmissionError):
@@ -2174,3 +2236,393 @@ def test_gate_missing_evaluator_and_operational_failure(
         ).decision
         == "stop"
     )
+
+
+@pytest.mark.parametrize("version", ["emend-replay-study-v1", STUDY_INDEX_SCHEMA])
+def test_actual_child_inspection_supports_both_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    weights.answer_fault = ScalarFault("device")
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    child = report.schedules[0].child_index
+    assert child is not None
+    if version == "emend-replay-study-v1":
+        verified = read_study_artifacts(
+            child, stored_limit=a.ARTIFACT_CAP, decoded_limit=STUDY_DECODED_LIMIT
+        )
+        (child.parent / "report.json").write_bytes(verified.report)
+        (child.parent / "report.emend").unlink()
+        (child.parent / ".emend-terminal.json").unlink()
+        child.write_bytes(
+            s._encode(
+                {
+                    "schema_version": version,
+                    "files": [
+                        {
+                            "path": name,
+                            "bytes": (child.parent / name).stat().st_size,
+                            "sha256": hashlib.sha256(
+                                (child.parent / name).read_bytes()
+                            ).hexdigest(),
+                        }
+                        for name in ("manifest.json", "execution.json", "report.json")
+                    ],
+                }
+            )
+        )
+        outer = json.loads(report.artifacts.read_bytes())
+        outer["files"] = [
+            entry
+            for entry in outer["files"]
+            if not entry["path"].endswith(("report.emend", ".emend-terminal.json"))
+        ]
+        outer["files"].append(
+            {
+                "path": str(
+                    (child.parent / "report.json").relative_to(report.artifacts.parent)
+                ),
+                "bytes": len(verified.report),
+                "sha256": hashlib.sha256(verified.report).hexdigest(),
+                "role": "legacy-child-report",
+            }
+        )
+        report.artifacts.write_bytes(s._encode(outer))
+        rehash_index(report.artifacts)
+    assert a.inspect_report(report.artifacts)["status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "schema",
+        "missing-schema",
+        "mixed",
+        "duplicate",
+        "escape",
+        "report-symlink",
+        "index-symlink",
+        "ancestor-symlink",
+        "fifo",
+        "stored",
+        "decoded",
+        "outer-missing",
+        "outer-mismatch",
+        "outer-extra-missing",
+        "outer-extra-corrupt",
+        "outer-duplicate-path",
+        "outer-duplicate-role",
+        "nested-index",
+        "provenance",
+    ],
+)
+def test_actual_child_reader_rejects_malformed_and_rehashed_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    import os
+
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    weights.answer_fault = ScalarFault("device")
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    child = report.schedules[0].child_index
+    assert child is not None
+    index = json.loads(child.read_bytes())
+    item = next(item for item in index["files"] if item["path"] == "report.emend")
+    if damage == "schema":
+        index["schema_version"] = "unknown"
+    elif damage == "missing-schema":
+        index.pop("schema_version")
+    elif damage == "mixed":
+        item["path"] = "report.json"
+    elif damage == "duplicate":
+        index["files"][-1] = dict(index["files"][0])
+    elif damage == "escape":
+        item["path"] = "../report.emend"
+    elif damage == "stored":
+        item["sha256"] = "0" * 64
+    elif damage == "decoded":
+        item["decoded"]["sha256"] = "0" * 64
+    elif damage == "provenance":
+        execution = child.parent / "execution.json"
+        data = json.loads(execution.read_bytes())
+        data["parent_execution_evidence_sha256"] = "0" * 64
+        execution.write_bytes(s._encode(data))
+        rehash_index(child)
+        index = json.loads(child.read_bytes())
+    elif damage in ("report-symlink", "fifo"):
+        leaf = child.parent / "report.emend"
+        data = leaf.read_bytes()
+        leaf.unlink()
+        if damage == "fifo":
+            os.mkfifo(leaf)
+        else:
+            target = tmp_path / "copy"
+            target.write_bytes(data)
+            leaf.symlink_to(target)
+    elif damage == "ancestor-symlink":
+        moved = child.parent.with_name("moved")
+        child.parent.rename(moved)
+        child.parent.symlink_to(moved, target_is_directory=True)
+    child.write_bytes(s._encode(index))
+    if damage == "nested-index":
+        child.write_bytes(b'{"nested":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}")
+    elif damage == "index-symlink":
+        target = tmp_path / "index-copy"
+        child.rename(target)
+        child.symlink_to(target)
+    outer = json.loads(report.artifacts.read_bytes())
+    if damage == "outer-missing":
+        outer["files"] = [
+            entry
+            for entry in outer["files"]
+            if not entry["path"].endswith("report.emend")
+        ]
+    elif damage == "outer-mismatch":
+        entry = next(
+            entry for entry in outer["files"] if entry["path"].endswith("report.emend")
+        )
+        entry["sha256"] = "0" * 64
+    elif damage in ("outer-extra-missing", "outer-extra-corrupt"):
+        extra = child.parent / "unused.bin"
+        extra.write_bytes(b"expected")
+        outer["files"].append(
+            {
+                "path": str(extra.relative_to(report.artifacts.parent)),
+                "bytes": 8,
+                "sha256": hashlib.sha256(b"expected").hexdigest(),
+                "role": "extra-child-file",
+            }
+        )
+    elif damage == "outer-duplicate-path":
+        entry = next(
+            entry for entry in outer["files"] if entry["path"].endswith("report.emend")
+        )
+        outer["files"].append({**entry, "role": "duplicate-child-path"})
+    elif damage == "outer-duplicate-role":
+        entry = next(
+            entry for entry in outer["files"] if entry["path"].endswith("report.emend")
+        )
+        entry["role"] = next(
+            item["role"] for item in outer["files"] if item["path"] == "report.json"
+        )
+    report.artifacts.write_bytes(s._encode(outer))
+    if damage not in ("fifo", "outer-mismatch"):
+        rehash_index(report.artifacts)
+    else:
+        entry = next(
+            entry
+            for entry in outer["files"]
+            if entry["path"].endswith("scopes/000/index.json")
+        )
+        data = child.read_bytes()
+        entry.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        report.artifacts.write_bytes(s._encode(outer))
+    if damage == "outer-extra-missing":
+        (child.parent / "unused.bin").unlink()
+    elif damage == "outer-extra-corrupt":
+        (child.parent / "unused.bin").write_bytes(b"modified")
+    if damage in ("index-symlink", "ancestor-symlink", "report-symlink"):
+        original_resolve, original_open = Path.resolve, Path.open
+
+        def resolve_guard(path: Path, *args: object, **kwargs: object) -> Path:
+            assert not path.is_relative_to(child.parent), "followed child path"
+            return original_resolve(path, *args, **kwargs)  # type: ignore[arg-type]
+
+        def open_guard(path: Path, *args: object, **kwargs: object) -> object:
+            assert not path.is_relative_to(child.parent), "opened child through Path"
+            return original_open(path, *args, **kwargs)  # type: ignore[call-overload]
+
+        monkeypatch.setattr(Path, "resolve", resolve_guard)
+        monkeypatch.setattr(Path, "open", open_guard)
+    with pytest.raises(a.AssayAdmissionError):
+        a.inspect_report(report.artifacts)
+
+
+@pytest.mark.parametrize("schema", [None, "emend-replay-study-v1", STUDY_INDEX_SCHEMA])
+def test_embedded_preflight_stays_legacy(tmp_path: Path, schema: str | None) -> None:
+    path, _ = write_evidence(tmp_path)
+    preflight = path.parent / "study-preflight.json"
+    value = json.loads(preflight.read_bytes())
+    if schema is not None:
+        value["study_index"]["schema_version"] = schema
+    payload = s._encode(value)
+    preflight.write_bytes(payload)
+    outer = json.loads(path.read_bytes())
+    next(
+        entry for entry in outer["artifacts"] if entry["role"] == "study-preflight"
+    ).update(bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest())
+    path.write_bytes(s._encode(outer))
+    if schema == STUDY_INDEX_SCHEMA:
+        with pytest.raises(a.AssayAdmissionError, match="encoded embedded"):
+            a.read_execution_evidence(path)
+    else:
+        assert a.read_execution_evidence(path).path == path
+
+
+def test_child_close_failure_keeps_parent_failed_and_index_unassigned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from emend._artifact_store import ArtifactStore, ArtifactStoreError
+
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    original_close = ArtifactStore.close
+    attempts: list[Path] = []
+
+    def close(store: ArtifactStore) -> None:
+        attempts.append(store._output_path)
+        original_close(store)
+        raise ArtifactStoreError(
+            "close_failed", "one or more descriptors failed to close"
+        ) from BaseExceptionGroup(
+            "ordered close failures",
+            [
+                ScalarFault("first-close"),
+                KeyboardInterrupt(),
+                ScalarFault("last-close"),
+            ],
+        )
+
+    monkeypatch.setattr(ArtifactStore, "close", close)
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert len(attempts) == 1 and len(weights.scopes) == 1 and weights.closes == 1
+    assert report.status == "failed" and report.schedules[0].child_index is None
+    assert report.schedules[0].treatment.status == "complete"
+    errors = [
+        error
+        for error in (report.primary_error, *report.cleanup_errors)
+        if error is not None and error.stage == "child.publication"
+    ]
+    assert [error.kind for error in errors] == [
+        "first-close",
+        "interrupted",
+        "last-close",
+    ]
+    child = tmp_path / "run" / "scopes" / "000" / "index.json"
+    assert child.is_file()
+    assert (child.parent / ".emend-terminal.json").read_bytes() == b" " * 1024
+    assert a.inspect_report(report.artifacts)["status"] == "failed"
+    prepared, _ = a.read_prepared_assay(manifest)
+    with pytest.raises(a.AssayAdmissionError):
+        a._check_simplification(prepared, report.artifacts)
+
+
+def test_subtree_allowances_charge_siblings_and_failed_staging_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from emend._artifact_store import ArtifactStore
+
+    manifest, weights, _ = prepared_run(tmp_path, monkeypatch)
+    original_plan = a._schedule_plan
+    original_publish = ArtifactStore.publish
+    original_create = ArtifactStore.create_output
+    allowances: list[int] = []
+    used: list[int] = []
+    stores: list[ArtifactStore] = []
+    prerequisite = 0
+
+    def schedule_plan(
+        context: a.PreparedContext,
+        schedule: a.Schedule,
+        evidence: a.ExecutionEvidence,
+        prepared: a.PreparedAssay,
+        output: Path,
+        *,
+        artifact_limit: int,
+        token_limit: int,
+    ) -> s.StudyPlan:
+        nonlocal prerequisite
+        prerequisite = evidence.path.stat().st_size + sum(
+            file.bytes for file in evidence.artifacts
+        )
+        local = sum(
+            path.stat().st_size
+            for path in output.parent.parent.rglob("*")
+            if path.is_file()
+        )
+        assert (
+            artifact_limit
+            == evidence.resources.retained_artifact_bytes
+            - prerequisite
+            - local
+            - a._ArtifactBudget.reserve_bytes
+        )
+        used.append(local)
+        allowances.append(artifact_limit)
+        return original_plan(
+            context,
+            schedule,
+            evidence,
+            prepared,
+            output,
+            artifact_limit=artifact_limit,
+            token_limit=token_limit,
+        )
+
+    def create(
+        cls: type[ArtifactStore],
+        *,
+        output: Path,
+        total_limit: int,
+        terminal_bytes: int,
+        max_entries: int,
+    ) -> ArtifactStore:
+        store = original_create(
+            output=output,
+            total_limit=total_limit,
+            terminal_bytes=terminal_bytes,
+            max_entries=max_entries,
+        )
+        assert total_limit == allowances[-1]
+        assert store.inventory().stored_bytes == terminal_bytes
+        assert len(store._roots) == 1 and store._roots[0].path == output
+        stores.append(store)
+        return store
+
+    def publish(
+        store: ArtifactStore,
+        name: str,
+        payload: bytes,
+        *,
+        stored_limit: int,
+        decoded_limit: int,
+    ) -> object:
+        if len(stores) == 3:
+            import os
+
+            def fail(*args: object, **kwargs: object) -> None:
+                raise OSError("link")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "link", fail)
+                return original_publish(
+                    store,
+                    name,
+                    payload,
+                    stored_limit=stored_limit,
+                    decoded_limit=decoded_limit,
+                )
+        return original_publish(
+            store, name, payload, stored_limit=stored_limit, decoded_limit=decoded_limit
+        )
+
+    monkeypatch.setattr(a, "_schedule_plan", schedule_plan)
+    monkeypatch.setattr(ArtifactStore, "create_output", classmethod(create))
+    monkeypatch.setattr(ArtifactStore, "publish", publish)
+    report = a.run_assay(manifest=manifest, output=tmp_path / "run")
+    assert report.status == "failed" and len(stores) == 3 and len(weights.scopes) == 3
+    assert len(allowances) == 3 and allowances[0] > allowances[1] > allowances[2]
+    retained = sum(
+        path.stat().st_size for path in (tmp_path / "run").rglob("*") if path.is_file()
+    )
+    stages = list((tmp_path / "run" / "scopes" / "002").glob(".emend-stage-*"))
+    assert len(stages) == 1 and stages[0].stat().st_size > 0
+    budget = object.__new__(a._ArtifactBudget)
+    budget.output = tmp_path / "run"
+    budget.limit = a.ARTIFACT_CAP
+    budget.prerequisite_bytes = prerequisite
+    assert budget.used() == retained + prerequisite
+    assert (
+        budget.available_for_child()
+        == a.ARTIFACT_CAP - retained - prerequisite - a._ArtifactBudget.reserve_bytes
+    )
+    assert a.inspect_report(report.artifacts)["status"] == "failed"

@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Literal, Protocol, TypeVar, cast
 
 from . import study as _study
+from ._artifact_store import ArtifactStoreError, ByteIdentity
+from ._study_artifacts import STUDY_DECODED_LIMIT, _raw_bytes, read_study_artifacts
 from .context import (
     Ask,
     Delete,
@@ -524,6 +526,32 @@ def resolve_artifacts(
             "execution evidence has unresolved prerequisite roles"
         )
     return resolved
+
+
+def _report_files(root: Path, artifacts: tuple[Artifact, ...]) -> dict[str, Path]:
+    """Verify the complete outer inventory without following any child path."""
+    files: dict[str, Path] = {}
+    paths: set[Path] = set()
+    for artifact in artifacts:
+        relative = Path(artifact.path)
+        if relative.is_absolute() or ".." in relative.parts or relative in paths:
+            raise AssayAdmissionError(
+                "artifact paths must be distinct and relative to evidence"
+            )
+        if not artifact.role or artifact.role in files:
+            raise AssayAdmissionError("artifact roles must be nonempty and unique")
+        files[artifact.role] = root / relative
+        paths.add(relative)
+    for artifact in artifacts:
+        try:
+            _raw_bytes(
+                files[artifact.role],
+                ARTIFACT_CAP,
+                ByteIdentity(artifact.bytes, artifact.sha256),
+            )
+        except (ValueError, ArtifactStoreError) as error:
+            raise AssayAdmissionError("invalid retained artifact") from error
+    return files
 
 
 def validate_execution_pins(
@@ -1579,7 +1607,12 @@ def _validate_prerequisites(paths: dict[str, Path], execution: ExecutionPin) -> 
         == _GRAPH_POLICY
     )
     _validate_memory_snapshots(study, require_graph=require_graph)
-    for entry in map(_object, _array(_object(preflight["study_index"])["files"])):
+    embedded_index = _object(preflight["study_index"])
+    if embedded_index.get("schema_version") not in (None, "emend-replay-study-v1"):
+        raise AssayAdmissionError(
+            "encoded embedded preflight study indices are unsupported"
+        )
+    for entry in map(_object, _array(embedded_index["files"])):
         payload = _study._encode(reports[_text(entry["path"])])
         if (
             len(payload) != entry["bytes"]
@@ -2634,7 +2667,9 @@ def run_assay(*, manifest: Path, output: Path) -> AssayReport:
                         record_errors(
                             (child.primary_error,) if child.primary_error else ()
                         )
-                        record_errors(_study._errors(failure, "child.publication"))
+                        record_errors(
+                            _study._errors(failure.original, "child.publication")
+                        )
                         blocked = "blocked by child publication failure"
                     except BaseException as failure:
                         record_errors(_study._errors(failure, "assay.schedule"))
@@ -2990,7 +3025,7 @@ def inspect_report(path: Path) -> dict[str, object]:
         entries = tuple(_artifact(value) for value in _array(index["files"]))
         if sum(entry.bytes for entry in entries) + path.stat().st_size > ARTIFACT_CAP:
             raise AssayAdmissionError("retained attempt exceeds the artifact cap")
-        files = resolve_artifacts(root, entries, require_roles=False)
+        files = _report_files(root, entries)
         prepared, evidence = read_prepared_assay(files["prepared-manifest"])
         if (
             sum(entry.bytes for entry in entries)
@@ -3146,12 +3181,52 @@ def inspect_report(path: Path) -> dict[str, object]:
                         "completed scope retains owned allocations"
                     )
             if result["child_index"] is not None:
-                child_index = Path(_text(result["child_index"])).resolve()
+                child_index = Path(_text(result["child_index"]))
+                if ".." in child_index.parts:
+                    raise AssayAdmissionError("child evidence is not indexed")
+                if not child_index.is_absolute():
+                    child_index = Path.cwd() / child_index
                 if not child_index.is_relative_to(root) or str(
                     child_index.relative_to(root)
                 ) not in {entry.path for entry in entries}:
                     raise AssayAdmissionError("child evidence is not indexed")
-                child = _object(_read_json(child_index.parent / "report.json"))
+                try:
+                    child_artifacts = read_study_artifacts(
+                        child_index,
+                        stored_limit=min(
+                            ARTIFACT_CAP, evidence.resources.retained_artifact_bytes
+                        ),
+                        decoded_limit=STUDY_DECODED_LIMIT,
+                    )
+                except (ValueError, ArtifactStoreError) as error:
+                    raise AssayAdmissionError(
+                        "invalid child study artifacts"
+                    ) from error
+                outer_files = {entry.path: entry for entry in entries}
+                for identity in child_artifacts.files:
+                    physical_path = Path(identity.path)
+                    if not physical_path.is_relative_to(root):
+                        raise AssayAdmissionError("child evidence is not indexed")
+                    outer = outer_files.get(str(physical_path.relative_to(root)))
+                    if (
+                        outer is None
+                        or outer.bytes != identity.stored.bytes
+                        or outer.sha256 != identity.stored.sha256
+                    ):
+                        raise AssayAdmissionError(
+                            "child physical identity is not indexed"
+                        )
+                try:
+                    child = _object(json.loads(child_artifacts.report))
+                    child_execution = (
+                        _object(json.loads(child_artifacts.execution))
+                        if child_artifacts.execution is not None
+                        else {}
+                    )
+                except (ValueError, UnicodeError) as error:
+                    raise AssayAdmissionError(
+                        "invalid child study artifacts"
+                    ) from error
                 _validate_memory_snapshots(child, require_graph=require_graph)
                 if (
                     child["startup_attempts"] != []
@@ -3162,9 +3237,6 @@ def inspect_report(path: Path) -> dict[str, object]:
                     raise AssayAdmissionError(
                         "child lifetime or treatment evidence differs"
                     )
-                child_execution = _object(
-                    _read_json(child_index.parent / "execution.json")
-                )
                 if (
                     child_execution.get("parent_execution_evidence_sha256")
                     != attestation_hash

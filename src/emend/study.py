@@ -19,7 +19,15 @@ from dataclasses import dataclass, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol, TypeVar, cast
 
+from ._artifact_store import ArtifactStore, ArtifactStoreError, TerminalReason
 from ._replay_origin import ReplayOrigin, token_digest
+from ._study_artifacts import (
+    STUDY_DECODED_LIMIT,
+    STUDY_INDEX_LIMIT,
+    STUDY_INDEX_SCHEMA,
+    STUDY_MAX_ENTRIES,
+    STUDY_TERMINAL_BYTES,
+)
 from .context import (
     Delete,
     DeletionRequest,
@@ -509,7 +517,7 @@ class StudyAdmissionError(ValueError):
 class StudyArtifactError(RuntimeError):
     """Publication failed. The immutable partial report preserves runtime evidence."""
 
-    def __init__(self, report: StudyReport, original: Exception) -> None:
+    def __init__(self, report: StudyReport, original: BaseException) -> None:
         self.report = report
         self.original = original
         super().__init__("study artifact publication failed")
@@ -1597,79 +1605,117 @@ def _evaluate(
     return tuple(updated), counts
 
 
+def _publication_failure(report: StudyReport, failure: BaseException) -> StudyReport:
+    errors = _errors(failure, "publication")
+    return replace(
+        report,
+        status="failed",
+        primary_error=report.primary_error or errors[0],
+        cleanup_errors=(*report.cleanup_errors, *errors),
+    )
+
+
 def _publish(
-    output: Path,
+    store: ArtifactStore,
     manifest: bytes,
     provenance: bytes | None,
     report: StudyReport,
     limit: int,
 ) -> StudyReport:
-    mark, timing_errors = _safe_begin(None, "publication")
-    payloads = {"manifest.json": manifest, "report.json": _encode(report)}
-    if provenance is not None:
-        payloads["execution.json"] = provenance
-    index = _encode(
-        {
-            "schema_version": _SCHEMA,
-            "files": [
-                {
-                    "path": name,
-                    "bytes": len(data),
-                    "sha256": hashlib.sha256(data).hexdigest(),
+    try:
+        mark, timing_errors = _safe_begin(None, "publication")
+        # Keep timer failures even if static publication fails before _safe_finish.
+        report = replace(
+            report,
+            status="failed" if timing_errors else report.status,
+            primary_error=report.primary_error
+            or (timing_errors[0] if timing_errors else None),
+            cleanup_errors=(*report.cleanup_errors, *timing_errors),
+        )
+        static = [store.publish_raw("manifest.json", manifest, stored_limit=limit)]
+        if provenance is not None:
+            static.append(
+                store.publish_raw("execution.json", provenance, stored_limit=limit)
+            )
+        cost, failures = _safe_finish(
+            mark, "publication-through-static-artifacts", None
+        )
+        report = replace(
+            report,
+            status="failed" if failures else report.status,
+            primary_error=report.primary_error or (failures[0] if failures else None),
+            cleanup_errors=(*report.cleanup_errors, *failures),
+            publication_cost=replace(
+                cost,
+                coverage="partial",
+                reason="final report/index publication and store closure excluded",
+            )
+            if cost.coverage != "unmeasured"
+            else cost,
+        )
+        payload = _encode(report)
+        if len(payload) > STUDY_DECODED_LIMIT:
+            raise _Failure("artifact", "scalar report exceeds decoded report limit")
+        receipt = store.publish(
+            "report.emend",
+            payload,
+            stored_limit=limit,
+            decoded_limit=STUDY_DECODED_LIMIT,
+        )
+        inventory = store.inventory()
+        expected = {file.path: file.stored for file in static}
+        expected[receipt.path] = receipt.stored
+        terminal_path = str(Path(receipt.path).parent / ".emend-terminal.json")
+        expected[terminal_path] = next(
+            file.stored for file in inventory.files if file.path == terminal_path
+        )
+        if (
+            {file.path: file.stored for file in inventory.files} != expected
+            or expected[terminal_path].bytes != STUDY_TERMINAL_BYTES
+            or expected[terminal_path].sha256
+            != hashlib.sha256(b" " * STUDY_TERMINAL_BYTES).hexdigest()
+        ):
+            raise _Failure(
+                "artifact", "study inventory differs from published payloads"
+            )
+        entries: list[dict[str, object]] = []
+        for file in inventory.files:
+            entry: dict[str, object] = {
+                "path": Path(file.path).name,
+                "encoding": receipt.encoding if file.path == receipt.path else "raw",
+                "bytes": file.stored.bytes,
+                "sha256": file.stored.sha256,
+            }
+            if file.path == receipt.path:
+                entry["decoded"] = {
+                    "bytes": receipt.decoded.bytes,
+                    "sha256": receipt.decoded.sha256,
                 }
-                for name, data in payloads.items()
-            ],
-        }
-    )
-    if sum(map(len, payloads.values())) + len(index) + 2048 > limit:
-        raise _Failure(
-            "artifact", "bounded scalar report exceeds retained artifact limit"
+            entries.append(entry)
+        index = _encode(
+            {
+                "schema_version": STUDY_INDEX_SCHEMA,
+                "publication_boundary": "payloads-and-index",
+                "files": entries,
+            }
         )
-    # output was exclusively reserved before loading. Each artifact is exclusive
-    # as well, so a publication failure cannot replace another run's file.
-    for name, data in payloads.items():
-        if name != "report.json":
-            with (output / name).open("xb") as stream:
-                stream.write(data)
-    cost, failures = _safe_finish(mark, "publication-through-static-artifacts", None)
-    timing_errors += failures
-    report = replace(
-        report,
-        status="failed" if timing_errors else report.status,
-        primary_error=report.primary_error
-        or (timing_errors[0] if timing_errors else None),
-        cleanup_errors=(*report.cleanup_errors, *timing_errors),
-        publication_cost=replace(
-            cost,
-            coverage="partial",
-            reason="final report and index writes are self-referential; duration excluded",
-        )
-        if cost.coverage != "unmeasured"
-        else cost,
-    )
-    payloads["report.json"] = _encode(report)
-    index = _encode(
-        {
-            "schema_version": _SCHEMA,
-            "files": [
-                {
-                    "path": name,
-                    "bytes": len(data),
-                    "sha256": hashlib.sha256(data).hexdigest(),
-                }
-                for name, data in payloads.items()
-            ],
-        }
-    )
-    if sum(map(len, payloads.values())) + len(index) > limit:
-        raise _Failure(
-            "artifact", "final scalar report exceeds retained artifact limit"
-        )
-    with (output / "report.json").open("xb") as stream:
-        stream.write(payloads["report.json"])
-    with (output / "index.json").open("xb") as stream:
-        stream.write(index)
-    return report
+        if len(index) > STUDY_INDEX_LIMIT:
+            raise _Failure("artifact", "study index exceeds index limit")
+        store.publish_raw("index.json", index, stored_limit=STUDY_INDEX_LIMIT)
+        return report
+    except BaseException as error:
+        raise StudyArtifactError(_publication_failure(report, error), error) from error
+
+
+def _terminal_reason(error: BaseException) -> TerminalReason:
+    if not isinstance(error, Exception):
+        return TerminalReason.interrupted
+    if isinstance(error, ArtifactStoreError):
+        try:
+            return TerminalReason(error.reason_code)
+        except ValueError:
+            pass
+    return TerminalReason.publication_failed
 
 
 def run_study(
@@ -1749,10 +1795,79 @@ def _execute_study(
 ) -> StudyReport:
     output, manifest = _admit(source, workload, plan, methods)
     try:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.mkdir()
-    except OSError as error:
+        if ".." in plan.output.parts:
+            raise StudyAdmissionError("output must not contain '..'")
+        lexical = plan.output if plan.output.is_absolute() else Path.cwd() / plan.output
+        lexical.parent.mkdir(parents=True, exist_ok=True)
+        store = ArtifactStore.create_output(
+            output=lexical,
+            total_limit=plan.resources.retained_artifact_bytes,
+            terminal_bytes=STUDY_TERMINAL_BYTES,
+            max_entries=STUDY_MAX_ENTRIES,
+        )
+    except (OSError, ArtifactStoreError) as error:
         raise StudyAdmissionError("cannot reserve a new artifact directory") from error
+    try:
+        report = _execute_reserved_study(
+            source=source,
+            workload=workload,
+            plan=plan,
+            methods=methods,
+            output=output,
+            manifest=manifest,
+            store=store,
+            borrowed=borrowed,
+            attestation=attestation,
+            check_boundary=check_boundary,
+        )
+    except BaseException as error:
+        original = error.original if isinstance(error, StudyArtifactError) else error
+        failures: list[BaseException] = [original]
+        terminal_error: BaseException | None = None
+        try:
+            store.terminal(_terminal_reason(original))
+        except BaseException as failure:
+            terminal_error = failure
+            failures.append(failure)
+        close_error: BaseException | None = None
+        try:
+            store.close()
+        except BaseException as failure:
+            close_error = failure
+            failures.append(failure)
+        cause = (
+            BaseExceptionGroup("ordered publication and cleanup failures", failures)
+            if len(failures) > 1
+            else original
+        )
+        if isinstance(error, StudyArtifactError):
+            report = error.report
+            for cleanup_failure in (terminal_error, close_error):
+                if cleanup_failure is not None:
+                    report = _publication_failure(report, cleanup_failure)
+            raise StudyArtifactError(report, cause) from cause
+        raise cause from None
+    try:
+        store.close()
+    except BaseException as error:
+        # Closure already attempted every descriptor. No terminal reopen is safe.
+        raise StudyArtifactError(_publication_failure(report, error), error) from error
+    return report
+
+
+def _execute_reserved_study(
+    *,
+    source: SealedSource,
+    workload: Workload,
+    plan: StudyPlan,
+    methods: tuple[FullReplay, ...],
+    output: Path,
+    manifest: bytes,
+    store: ArtifactStore,
+    borrowed: _Weights | None,
+    attestation: bytes | None,
+    check_boundary: Callable[[], None] | None,
+) -> StudyReport:
     startup = _Recorder(plan)
     weights = borrowed
     provenance: bytes | None = None
@@ -1896,15 +2011,9 @@ def _execute_study(
     )
     try:
         return _publish(
-            output, resolved, provenance, report, plan.resources.retained_artifact_bytes
+            store, resolved, provenance, report, plan.resources.retained_artifact_bytes
         )
-    except Exception as error:
-        failure = _error(error, "publication")
-        report = replace(
-            report,
-            status="failed",
-            primary_error=primary or failure,
-            cleanup_errors=(*cleanup, failure),
-            publication_cost=_unmeasured("publication", "artifact write failed"),
-        )
-        raise StudyArtifactError(report, error) from error
+    except StudyArtifactError:
+        raise
+    except BaseException as error:
+        raise StudyArtifactError(_publication_failure(report, error), error) from error

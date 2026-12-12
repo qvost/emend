@@ -1,4 +1,4 @@
-"""Private, bounded publication for opaque encoded artifact bytes.
+"""Private, bounded publication for opaque artifact bytes.
 
 All paths below an owned root are walked through open directory descriptors.
 The caller must keep every declared root exclusive while the store is open.
@@ -15,7 +15,7 @@ import threading
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, Never, cast
 
 from . import _artifact_codec
 
@@ -197,45 +197,56 @@ def _file_flags(access: int) -> int:
 
 
 def _open_directory(path: Path) -> int:
-    flags = _directory_flags()
-    descriptor = os.open(os.sep, flags)
+    descriptors: list[int] = []
     try:
-        for component in path.parts[1:]:
-            child = os.open(component, flags, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = child
-        return descriptor
-    except BaseException:
-        try:
-            os.close(descriptor)
-        except OSError:
-            pass
-        raise
+        _open_read_directory(path, descriptors)
+    except BaseException as error:
+        raise _with_cleanup(error, _close_read_descriptors(descriptors)) from None
+    return _retain_directory(descriptors)
 
 
 def _open_relative_directory(descriptor: int, components: tuple[str, ...]) -> int:
     flags = _directory_flags()
-    current = os.dup(descriptor)
+    descriptors = [os.dup(descriptor)]
     try:
         for component in components:
-            child = os.open(component, flags, dir_fd=current)
-            os.close(current)
-            current = child
-        return current
-    except BaseException:
-        try:
-            os.close(current)
-        except OSError:
-            pass
-        raise
+            descriptors.append(os.open(component, flags, dir_fd=descriptors[-1]))
+    except BaseException as error:
+        raise _with_cleanup(error, _close_read_descriptors(descriptors)) from None
+    return _retain_directory(descriptors)
 
 
-def _close_best_effort(descriptors: list[int]) -> None:
-    for descriptor in reversed(descriptors):
-        try:
-            os.close(descriptor)
-        except BaseException:
-            pass
+def _with_cleanup(error: BaseException, failures: list[BaseException]) -> BaseException:
+    return (
+        BaseExceptionGroup("ordered operation and close failures", [error, *failures])
+        if failures
+        else error
+    )
+
+
+def _retain_directory(descriptors: list[int]) -> int:
+    result = descriptors.pop()
+    failures = _close_read_descriptors(descriptors)
+    if failures:
+        failures.extend(_close_read_descriptors([result]))
+        raise BaseExceptionGroup("ordered descriptor close failures", failures)
+    return result
+
+
+def _store_failure(
+    error: BaseException,
+    failures: list[BaseException],
+    reason: _ErrorCode,
+    message: str,
+) -> Never:
+    cause = _with_cleanup(error, failures)
+    if not isinstance(error, Exception):
+        raise cause from None
+    if isinstance(error, ArtifactStoreError):
+        if not failures:
+            raise error
+        reason, message = error.reason_code, cast(str, error.args[0])
+    raise ArtifactStoreError(reason, message) from cause
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,12 +309,10 @@ def _scan(
                                     "directory changed during inventory",
                                 )
                             visit(child_fd, path)
-                        except BaseException:
-                            try:
-                                os.close(child_fd)
-                            except OSError:
-                                pass
-                            raise
+                        except BaseException as error:
+                            raise _with_cleanup(
+                                error, _close_read_descriptors([child_fd])
+                            ) from None
                         else:
                             os.close(child_fd)
                         continue
@@ -340,12 +349,10 @@ def _scan(
                             raise _ScanFailure(
                                 "inventory_failed", "file changed during inventory"
                             )
-                    except BaseException:
-                        try:
-                            os.close(file_fd)
-                        except OSError:
-                            pass
-                        raise
+                    except BaseException as error:
+                        raise _with_cleanup(
+                            error, _close_read_descriptors([file_fd])
+                        ) from None
                     else:
                         os.close(file_fd)
                     total += file_bytes
@@ -365,6 +372,10 @@ def _scan(
             error.reason_code, "complete inventory failed"
         ) from error
     except OSError as error:
+        raise ArtifactStoreError(
+            "inventory_failed", "complete inventory failed"
+        ) from error
+    except ExceptionGroup as error:
         raise ArtifactStoreError(
             "inventory_failed", "complete inventory failed"
         ) from error
@@ -650,7 +661,6 @@ class ArtifactStore:
         local_descriptors: list[int] = []
         parent_fd: int | None = None
         output_fd: int | None = None
-        terminal_fd: int | None = None
         inventory_complete = False
         try:
             for path in roots_to_open:
@@ -690,77 +700,147 @@ class ArtifactStore:
             )
             local_descriptors.append(output_fd)
             os.fsync(parent_fd)
-            terminal_fd = os.open(
-                _TERMINAL_NAME,
-                _file_flags(os.O_RDWR | os.O_CREAT | os.O_EXCL),
-                0o600,
-                dir_fd=output_fd,
+            return cls._prepare(
+                roots=tuple(roots),
+                output_path=output_path,
+                output_fd=output_fd,
+                parent_fd=parent_fd,
+                descriptors=local_descriptors,
+                inventory=inventory,
+                entry_count=entry_count + 1,
+                total_limit=total_limit,
+                terminal_bytes=terminal_bytes,
+                max_entries=max_entries,
+                frames=frames,
             )
-            local_descriptors.append(terminal_fd)
-            if not hasattr(os, "posix_fallocate"):
-                raise ArtifactStoreError(
-                    "publication_failed", "terminal preallocation is unavailable"
-                )
-            os.posix_fallocate(terminal_fd, 0, terminal_bytes)
-            blank = b" " * min(_IO_CHUNK_BYTES, terminal_bytes)
-            remaining = terminal_bytes
-            while remaining:
-                block = blank[: min(len(blank), remaining)]
-                _write_all(terminal_fd, block)
-                remaining -= len(block)
-            os.fsync(terminal_fd)
-            os.fsync(output_fd)
-            os.close(parent_fd)
-            local_descriptors.remove(parent_fd)
-            parent_fd = None
+        except BaseException as error:
+            _store_failure(
+                error,
+                _close_read_descriptors(local_descriptors),
+                "inventory_failed" if not inventory_complete else "publication_failed",
+                "artifact store creation failed",
+            )
 
-            instance = cls.__new__(cls)
-            instance._roots = tuple(roots)
-            instance._output_path = output_path
-            instance._output_fd = output_fd
-            instance._terminal_fd = terminal_fd
-            instance._terminal_bytes = terminal_bytes
-            instance._total_limit = total_limit
-            instance._max_entries = max_entries
-            instance._frames = frames
-            instance._terminal_receipts = {
-                reason: FileIdentity(
-                    os.fspath(output_path / _TERMINAL_NAME), _identity(frame)
-                )
-                for reason, frame in frames.items()
-            }
-            instance._lock = threading.RLock()
-            instance._closed = False
-            instance._failed = False
-            instance._terminal_used = False
-            instance._stage_counter = 0
-            instance._reserved_bytes = inventory.stored_bytes + terminal_bytes
-            instance._reserved_entries = entry_count + 2
-            local_descriptors.remove(output_fd)
-            local_descriptors.remove(terminal_fd)
-            for root in roots:
-                local_descriptors.remove(root.descriptor)
-            return instance
-        except ArtifactStoreError:
-            _close_best_effort(local_descriptors)
-            raise
-        except OSError as error:
-            _close_best_effort(local_descriptors)
-            reason: _ErrorCode = (
-                "inventory_failed" if not inventory_complete else "publication_failed"
+    @classmethod
+    def create_output(
+        cls,
+        *,
+        output: Path,
+        total_limit: int,
+        terminal_bytes: int,
+        max_entries: int,
+    ) -> ArtifactStore:
+        """Own only a fresh output subtree within the caller's local allowance."""
+        total_limit = _positive_integer(total_limit, "total_limit")
+        terminal_bytes = _positive_integer(terminal_bytes, "terminal_bytes")
+        max_entries = _positive_integer(max_entries, "max_entries")
+        output_path = _absolute_path(output, "output")
+        if output_path == output_path.parent:
+            raise ArtifactStoreError("invalid_argument", "output must be a new child")
+        if terminal_bytes > total_limit:
+            raise ArtifactStoreError(
+                "capacity_exceeded", "terminal exceeds total_limit"
             )
+        frames = _terminal_frames(
+            baseline_files=0,
+            baseline_bytes=0,
+            total_limit=total_limit,
+            terminal_bytes=terminal_bytes,
+        )
+        descriptors: list[int] = []
+        try:
+            parent_fd = _open_directory(output_path.parent)
+            descriptors.append(parent_fd)
+            os.mkdir(output_path.name, mode=0o700, dir_fd=parent_fd)
+            output_fd = os.open(output_path.name, _directory_flags(), dir_fd=parent_fd)
+            descriptors.append(output_fd)
+            root_fd = os.dup(output_fd)
+            descriptors.append(root_fd)
+            os.fsync(parent_fd)
+            return cls._prepare(
+                roots=(_Root(output_path, root_fd),),
+                output_path=output_path,
+                output_fd=output_fd,
+                parent_fd=parent_fd,
+                descriptors=descriptors,
+                inventory=Inventory((), 0),
+                entry_count=0,
+                total_limit=total_limit,
+                terminal_bytes=terminal_bytes,
+                max_entries=max_entries,
+                frames=frames,
+            )
+        except BaseException as error:
+            _store_failure(
+                error,
+                _close_read_descriptors(descriptors),
+                "publication_failed",
+                "artifact store creation failed",
+            )
+
+    @classmethod
+    def _prepare(
+        cls,
+        *,
+        roots: tuple[_Root, ...],
+        output_path: Path,
+        output_fd: int,
+        parent_fd: int,
+        descriptors: list[int],
+        inventory: Inventory,
+        entry_count: int,
+        total_limit: int,
+        terminal_bytes: int,
+        max_entries: int,
+        frames: dict[TerminalReason, bytes],
+    ) -> ArtifactStore:
+        terminal_fd = os.open(
+            _TERMINAL_NAME,
+            _file_flags(os.O_RDWR | os.O_CREAT | os.O_EXCL),
+            0o600,
+            dir_fd=output_fd,
+        )
+        descriptors.append(terminal_fd)
+        if not hasattr(os, "posix_fallocate"):
             raise ArtifactStoreError(
-                reason, "artifact store creation failed"
-            ) from error
-        except Exception as error:
-            _close_best_effort(local_descriptors)
-            reason = "inventory_failed" if output_fd is None else "publication_failed"
-            raise ArtifactStoreError(
-                reason, "artifact store creation failed"
-            ) from error
-        except BaseException:
-            _close_best_effort(local_descriptors)
-            raise
+                "publication_failed", "terminal preallocation is unavailable"
+            )
+        os.posix_fallocate(terminal_fd, 0, terminal_bytes)
+        blank = b" " * min(_IO_CHUNK_BYTES, terminal_bytes)
+        remaining = terminal_bytes
+        while remaining:
+            block = blank[: min(len(blank), remaining)]
+            _write_all(terminal_fd, block)
+            remaining -= len(block)
+        os.fsync(terminal_fd)
+        os.fsync(output_fd)
+        descriptors.remove(parent_fd)
+        os.close(parent_fd)
+
+        instance = cls.__new__(cls)
+        instance._roots = roots
+        instance._output_path = output_path
+        instance._output_fd = output_fd
+        instance._terminal_fd = terminal_fd
+        instance._terminal_bytes = terminal_bytes
+        instance._total_limit = total_limit
+        instance._max_entries = max_entries
+        instance._frames = frames
+        instance._terminal_receipts = {
+            reason: FileIdentity(
+                os.fspath(output_path / _TERMINAL_NAME), _identity(frame)
+            )
+            for reason, frame in frames.items()
+        }
+        instance._lock = threading.RLock()
+        instance._closed = False
+        instance._failed = False
+        instance._terminal_used = False
+        instance._stage_counter = 0
+        instance._reserved_bytes = inventory.stored_bytes + terminal_bytes
+        instance._reserved_entries = entry_count + 1
+        descriptors.clear()
+        return instance
 
     def inventory(self) -> Inventory:
         with self._lock:
@@ -811,94 +891,102 @@ class ArtifactStore:
                 self._failed = True
                 raise
 
-            try:
-                inventory, entry_count = _scan(
-                    self._roots,
-                    max_entries=self._max_entries,
-                    total_limit=self._total_limit,
-                )
-            except ArtifactStoreError:
-                self._failed = True
-                raise
-            except Exception as error:
-                self._failed = True
-                raise ArtifactStoreError(
-                    "inventory_failed", "complete inventory failed"
-                ) from error
-            except BaseException:
-                self._failed = True
-                raise
-            if (
-                max(self._reserved_bytes, inventory.stored_bytes) + 2 * len(encoded)
-                > self._total_limit
-                or max(self._reserved_entries, entry_count) + 2 > self._max_entries
-            ):
-                self._failed = True
-                raise ArtifactStoreError(
-                    "capacity_exceeded", "publication peak exceeds store limits"
-                )
-
-            self._reserved_bytes = max(
-                self._reserved_bytes, inventory.stored_bytes
-            ) + 2 * len(encoded)
-            self._reserved_entries = max(self._reserved_entries, entry_count) + 2
-            self._stage_counter += 1
-            stage_name = f"{_STAGING_PREFIX}{self._stage_counter:08x}"
-            stage_fd: int | None = None
-            try:
-                stage_fd = os.open(
-                    stage_name,
-                    _file_flags(os.O_WRONLY | os.O_CREAT | os.O_EXCL),
-                    0o600,
-                    dir_fd=self._output_fd,
-                )
-                _write_all(stage_fd, encoded)
-                os.fsync(stage_fd)
-                os.close(stage_fd)
-                stage_fd = None
-                os.link(
-                    stage_name,
-                    name,
-                    src_dir_fd=self._output_fd,
-                    dst_dir_fd=self._output_fd,
-                    follow_symlinks=False,
-                )
-                os.fsync(self._output_fd)
-                os.unlink(stage_name, dir_fd=self._output_fd)
-                os.fsync(self._output_fd)
-            except Exception as error:
-                self._failed = True
-                if stage_fd is not None:
-                    try:
-                        os.close(stage_fd)
-                    except OSError:
-                        pass
-                if isinstance(error, ArtifactStoreError):
-                    raise
-                raise ArtifactStoreError(
-                    "publication_failed", "artifact publication failed"
-                ) from error
-            except BaseException:
-                self._failed = True
-                if stage_fd is not None:
-                    try:
-                        os.close(stage_fd)
-                    except OSError:
-                        pass
-                raise
-
-            self._reserved_bytes = max(
-                self._reserved_bytes - len(encoded),
-                inventory.stored_bytes + len(encoded),
-            )
-            self._reserved_entries = max(self._reserved_entries - 1, entry_count + 1)
-            artifact_path = os.fspath(self._output_path / name)
+            receipt = self._publish_bytes(name, encoded)
             return StoredArtifact(
-                artifact_path,
-                _ENCODING,
-                _identity(encoded),
-                _identity(payload),
+                receipt.path, _ENCODING, receipt.stored, _identity(payload)
             )
+
+    def publish_raw(
+        self, name: str, payload: bytes, *, stored_limit: int
+    ) -> FileIdentity:
+        with self._lock:
+            self._require_open()
+            if self._failed:
+                raise ArtifactStoreError(
+                    "publication_failed", "normal writes are disabled"
+                )
+            _validate_name(name)
+            stored_limit = _positive_integer(stored_limit, "stored_limit")
+            if type(payload) is not bytes:
+                raise ArtifactStoreError("invalid_argument", "payload must be bytes")
+            if len(payload) > stored_limit:
+                self._failed = True
+                raise ArtifactStoreError(
+                    "capacity_exceeded", "raw payload exceeds stored_limit"
+                )
+            return self._publish_bytes(name, payload)
+
+    def _publish_bytes(self, name: str, payload: bytes) -> FileIdentity:
+        try:
+            inventory, entry_count = _scan(
+                self._roots,
+                max_entries=self._max_entries,
+                total_limit=self._total_limit,
+            )
+        except ArtifactStoreError:
+            self._failed = True
+            raise
+        except Exception as error:
+            self._failed = True
+            raise ArtifactStoreError(
+                "inventory_failed", "complete inventory failed"
+            ) from error
+        except BaseException:
+            self._failed = True
+            raise
+        if (
+            max(self._reserved_bytes, inventory.stored_bytes) + 2 * len(payload)
+            > self._total_limit
+            or max(self._reserved_entries, entry_count) + 2 > self._max_entries
+        ):
+            self._failed = True
+            raise ArtifactStoreError(
+                "capacity_exceeded", "publication peak exceeds store limits"
+            )
+
+        self._reserved_bytes = max(
+            self._reserved_bytes, inventory.stored_bytes
+        ) + 2 * len(payload)
+        self._reserved_entries = max(self._reserved_entries, entry_count) + 2
+        self._stage_counter += 1
+        stage_name = f"{_STAGING_PREFIX}{self._stage_counter:08x}"
+        stage_fd: int | None = None
+        try:
+            stage_fd = os.open(
+                stage_name,
+                _file_flags(os.O_WRONLY | os.O_CREAT | os.O_EXCL),
+                0o600,
+                dir_fd=self._output_fd,
+            )
+            _write_all(stage_fd, payload)
+            os.fsync(stage_fd)
+            closing_fd, stage_fd = stage_fd, None
+            os.close(closing_fd)
+            os.link(
+                stage_name,
+                name,
+                src_dir_fd=self._output_fd,
+                dst_dir_fd=self._output_fd,
+                follow_symlinks=False,
+            )
+            os.fsync(self._output_fd)
+            os.unlink(stage_name, dir_fd=self._output_fd)
+            os.fsync(self._output_fd)
+        except BaseException as error:
+            self._failed = True
+            failures = (
+                _close_read_descriptors([stage_fd]) if stage_fd is not None else []
+            )
+            _store_failure(
+                error, failures, "publication_failed", "artifact publication failed"
+            )
+
+        self._reserved_bytes = max(
+            self._reserved_bytes - len(payload),
+            inventory.stored_bytes + len(payload),
+        )
+        self._reserved_entries = max(self._reserved_entries - 1, entry_count + 1)
+        return FileIdentity(os.fspath(self._output_path / name), _identity(payload))
 
     def read(
         self, artifact: StoredArtifact, *, stored_limit: int, decoded_limit: int

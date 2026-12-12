@@ -1667,3 +1667,257 @@ def test_persisted_instance_holds_lock_and_parent_through_rename_and_cleanup(
     assert len(opened) == 1 and closed == opened
     assert phases == ["open", "read", "read", "decode", "close"]
     assert stat.S_ISDIR(os.fstat(store._output_fd).st_mode)
+
+
+def ordered_leaves(error: BaseException) -> tuple[BaseException, ...]:
+    if isinstance(error, BaseExceptionGroup):
+        return tuple(
+            leaf for child in error.exceptions for leaf in ordered_leaves(child)
+        )
+    if isinstance(error.__cause__, BaseExceptionGroup):
+        return ordered_leaves(error.__cause__)
+    return (error,)
+
+
+def test_local_output_owns_only_its_subtree_and_raw_transport(tmp_path: Path) -> None:
+    (tmp_path / "sibling").mkdir()
+    (tmp_path / "sibling" / "too-large").write_bytes(b"x" * 20_000)
+    os.mkfifo(tmp_path / "prerequisite-fifo")
+    store = ArtifactStore.create_output(
+        output=tmp_path / "child", total_limit=1044, terminal_bytes=1024, max_entries=3
+    )
+    try:
+        assert store._roots[0].path == tmp_path / "child"
+        assert store._roots[0].descriptor != store._output_fd
+        assert store._reserved_bytes == 1024
+        receipt = store.publish_raw("manifest.json", b"0123456789", stored_limit=10)
+        assert type(receipt) is FileIdentity
+        assert receipt.stored == ByteIdentity(
+            10, hashlib.sha256(b"0123456789").hexdigest()
+        )
+        assert store.inventory().stored_bytes == 1034
+        assert len(store.inventory().files) == 2
+        with pytest.raises(ArtifactStoreError, match="peak"):
+            store.publish_raw("overflow", b"x" * 6, stored_limit=6)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "fault", ["exists", "symlink", "fifo", "capacity", "entries", "fallocate", "fsync"]
+)
+def test_local_output_rejects_before_return(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    output = tmp_path / "child"
+    if fault == "exists":
+        output.mkdir()
+        (output / "keep").write_bytes(b"keep")
+    elif fault in ("symlink", "fifo"):
+        parent = tmp_path / "bad"
+        if fault == "symlink":
+            parent.symlink_to(tmp_path, target_is_directory=True)
+        else:
+            os.mkfifo(parent)
+        output = parent / "child"
+
+    def fail(*args: object) -> Never:
+        raise OSError("private")
+
+    if fault in ("fallocate", "fsync"):
+        monkeypatch.setattr(
+            os, "posix_fallocate" if fault == "fallocate" else "fsync", fail
+        )
+    with pytest.raises(ArtifactStoreError):
+        ArtifactStore.create_output(
+            output=output,
+            total_limit=1023 if fault == "capacity" else 10_000,
+            terminal_bytes=1024,
+            max_entries=0 if fault == "entries" else 10,
+        )
+    if fault == "exists":
+        assert (output / "keep").read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("relative", [False, True])
+@pytest.mark.parametrize("close_failure", [False, True])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_writer_traversal_tracks_all_acquisitions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    relative: bool,
+    close_failure: bool,
+    interrupted: bool,
+) -> None:
+    nested = tmp_path / "one" / "two" / "three"
+    nested.mkdir(parents=True)
+    borrowed = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    primary = KeyboardInterrupt() if interrupted else OSError("open")
+    real_open, real_close, real_dup = os.open, os.close, os.dup
+    acquired: list[int] = []
+    closed: list[int] = []
+    faults: list[BaseException] = []
+
+    def open_dir(
+        name: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        if name == "three":
+            raise primary
+        fd = real_open(name, flags, mode, dir_fd=dir_fd)
+        acquired.append(fd)
+        return fd
+
+    def dup(fd: int) -> int:
+        result = real_dup(fd)
+        acquired.append(result)
+        return result
+
+    def close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+        if close_failure:
+            error = OSError("close")
+            faults.append(error)
+            raise error
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", open_dir)
+            patch.setattr(os, "dup", dup)
+            patch.setattr(os, "close", close)
+            with pytest.raises(BaseException) as caught:
+                if relative:
+                    store_module._open_relative_directory(
+                        borrowed, ("one", "two", "three")
+                    )
+                else:
+                    store_module._open_directory(nested)
+        assert closed == list(reversed(acquired))
+        assert ordered_leaves(caught.value) == (primary, *faults)
+        assert stat.S_ISDIR(os.fstat(borrowed).st_mode)
+    finally:
+        real_close(borrowed)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_scan_primary_and_all_nested_close_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool, interrupted: bool
+) -> None:
+    store = ArtifactStore.create_output(
+        output=tmp_path / "output",
+        total_limit=100_000,
+        terminal_bytes=1024,
+        max_entries=32,
+    )
+    if nested:
+        directory = tmp_path / "output" / "one" / "two"
+        directory.mkdir(parents=True)
+        (directory / "payload").write_bytes(b"x")
+    primary = KeyboardInterrupt() if interrupted else OSError("read")
+    real_open, real_close, real_read = os.open, os.close, os.read
+    owned: set[int] = set()
+    close_errors: list[BaseException] = []
+    closed: list[int] = []
+    armed = False
+
+    def open_fd(
+        name: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        fd = real_open(name, flags, mode, dir_fd=dir_fd)
+        owned.add(fd)
+        return fd
+
+    def read(fd: int, size: int) -> bytes:
+        nonlocal armed
+        if not nested or Path(os.readlink(f"/proc/self/fd/{fd}")).name == "payload":
+            armed = True
+            raise primary
+        return real_read(fd, size)
+
+    def close(fd: int) -> None:
+        real_close(fd)
+        if fd in owned and armed:
+            closed.append(fd)
+            error = OSError("close")
+            close_errors.append(error)
+            raise error
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", open_fd)
+            patch.setattr(os, "read", read)
+            patch.setattr(os, "close", close)
+            with pytest.raises(BaseException) as caught:
+                store.publish_raw("manifest.json", b"{}", stored_limit=2)
+            assert store._failed
+            assert ordered_leaves(caught.value) == (primary, *close_errors)
+            assert len(close_errors) >= (3 if nested else 1)
+            assert len(closed) == len(set(closed))
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("fault", ["short", "zero", "write-close", "close", "unlink"])
+def test_raw_publication_uses_tracked_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    store = ArtifactStore.create_output(
+        output=tmp_path / "out", total_limit=10_000, terminal_bytes=1024, max_entries=10
+    )
+    real_write, real_close = os.write, os.close
+    primary, secondary = OSError("write"), OSError("close")
+    calls = 0
+
+    def write(fd: int, data: bytes | memoryview) -> int:
+        nonlocal calls
+        calls += 1
+        if fault == "short":
+            return real_write(fd, data[:1])
+        if fault == "zero":
+            return 0
+        raise primary
+
+    def close(fd: int) -> None:
+        real_close(fd)
+        if stat.S_ISREG(os.stat(tmp_path / "out" / ".emend-stage-00000001").st_mode):
+            raise secondary
+
+    def fail_unlink(*args: object, **kwargs: object) -> Never:
+        raise primary
+
+    try:
+        with monkeypatch.context() as patch:
+            if fault in ("short", "zero", "write-close"):
+                patch.setattr(os, "write", write)
+            if fault in ("write-close", "close"):
+                # Inventory closes before staging exists.
+                def stage_close(fd: int) -> None:
+                    if Path(os.readlink(f"/proc/self/fd/{fd}")).name.startswith(
+                        ".emend-stage-"
+                    ):
+                        close(fd)
+                    else:
+                        real_close(fd)
+
+                patch.setattr(os, "close", stage_close)
+            if fault == "unlink":
+                patch.setattr(os, "unlink", fail_unlink)
+            if fault == "short":
+                assert (
+                    store.publish_raw("raw", b"abcdef", stored_limit=6).stored.bytes
+                    == 6
+                )
+                assert calls == 6
+            else:
+                with pytest.raises(ArtifactStoreError) as caught:
+                    store.publish_raw("raw", b"abcdef", stored_limit=6)
+                if fault == "write-close":
+                    assert ordered_leaves(caught.value) == (primary, secondary)
+                assert store._failed and list((tmp_path / "out").glob(".emend-stage-*"))
+                reserved = store._reserved_bytes
+                with pytest.raises(ArtifactStoreError, match="disabled"):
+                    store.publish_raw("after", b"x", stored_limit=1)
+                assert store._reserved_bytes == reserved
+    finally:
+        store.close()
