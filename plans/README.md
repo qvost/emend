@@ -194,9 +194,18 @@ recomputation and scientific gates remain pending.
 Plan 014 proposes a private CPU context that reuses the existing treatment loop
 across independent scopes. Two independent design reviews found and corrected
 a missing context-wide timing requirement. The rechecked design has no remaining
-blocker. First-demand key publication, observation behavior and physical
-accounting need focused implementation proof before persisted assay integration
-or a separately reviewed CUDA release.
+blocker. Its five-file implementation is assigned to one isolated worker.
+First-demand key publication, observation behavior and physical accounting need
+focused implementation proof before persisted assay integration or a separately
+reviewed CUDA release.
+
+The [CPU persistence requirements](research/cpu-persistence-v15.md) specify a
+separate diagnostic schema, complete identity bindings and dedicated snapshot
+validation. Two read-only research tracks and an independent review checked the
+requirements against current source. Six disposable core-only byte fixtures
+confirmed the formed-payload storage formula at the exact allowance and one byte
+below it. This establishes no CPU persistence implementation, pre-execution
+complete failure-output bound, whole-assay fit or scientific gate.
 
 ## Findings considered and rejected
 
