@@ -321,6 +321,17 @@ through captured original objects. Implementation remains pending. Shared-model
 close, eager and loader custody, actual device execution and scientific gates
 remain separate work.
 
+[Plan 023](023-declared-root-artifact-accounting.md) specifies one parent budget
+over caller-declared artifact roots, with complete physical inventory, child
+allowances and conservative failed-child floors. Independent source-bound
+design review approved the five-file scope, combined root and physical entry
+bound, queued decision/report/index peak admission and terminal-only handling
+after attempted parent transport failure. A distinct parent index and bounded
+read-only full-root inspection preserve legacy formats and scientific checks.
+Implementation remains pending. Declared-root coverage and publication do not
+certify final descriptor close, historical exclusivity, universal failure
+retention, future assay fit or any scientific gate.
+
 ## Findings considered and rejected
 
 - A public serving API, UI and backend registry remain outside the accepted first research scope.
