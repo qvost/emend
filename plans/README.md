@@ -294,14 +294,22 @@ remain recorded. Public ledger schemas and existing scientific policy are
 unchanged. These synthetic CPU controls establish no model parity, CUDA
 completion, graph cleanup, assay fit or scientific gate.
 
-[Plan 021](021-error-message-retention.md) specifies safe message formatting in
+[Plan 021](021-error-message-retention.md) implements safe message formatting in
 the answer wrapper and execution-error classifier. It preserves complete
 printable messages, original causes, partial answer IDs and ordered grouped
-failures when an exception's text conversion raises. Independent source-bound
-design review approved the two-file CPU plan. Implementation remains pending.
-Raw formatting inside model load, synchronization and forward paths remains
-part of their separate custody corrections. No device or scientific release
-follows from this design.
+failures when an exception's text conversion raises. The exact two-file typing
+selection exposed an unchanged optional-target diagnostic. The coordinator
+reproduced it on the accepted baseline and made the existing missing-target and
+registry checks explicit, preserving rejection order and exception text.
+Final independent review approved the implementation and documentation.
+Coordinator checks passed 22 new controls, four selected legacy cases, 20
+registration controls and one captured-allocation cleanup control, strict
+two-file mypy, Ruff, formatting and complete patch whitespace checks. The
+original worker and first coordinator correction stopped under their declared
+conditions and remain read-only. Their typing and formatting failures and the
+known optional pytest warnings remain recorded. Raw formatting inside model
+load, synchronization and forward paths remains part of separate custody
+corrections. These CPU controls establish no device or scientific release.
 
 ## Findings considered and rejected
 

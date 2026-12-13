@@ -80,18 +80,25 @@ class BackendError(RuntimeError):
         self.kind = kind
 
 
+def _error_message(error: BaseException) -> str:
+    try:
+        return str(error)
+    except BaseException:
+        return "<unprintable exception>"
+
+
 class AnswerError(BackendError):
     """A failed question retains every token emitted before its failure."""
 
     def __init__(self, cause: Exception, partial_tokens: tuple[int, ...]) -> None:
+        self.partial_tokens = partial_tokens
         kind = getattr(cause, "kind", "backend")
         if kind not in ("oom", "device", "synchronization", "backend"):
             kind = "backend"
         super().__init__(
-            str(cause),
+            _error_message(cause),
             kind=cast(Literal["oom", "device", "synchronization", "backend"], kind),
         )
-        self.partial_tokens = partial_tokens
 
 
 def _execution_error(error: BaseException) -> BaseException:
@@ -106,16 +113,16 @@ def _execution_error(error: BaseException) -> BaseException:
         return error.derive(children)
     kind: Literal["oom", "device"]
     if isinstance(error, torch.cuda.OutOfMemoryError):
+        message = _error_message(error)
         kind = "oom"
-    elif (
-        isinstance(error, RuntimeError)
-        and not isinstance(error, BackendError)
-        and "cuda" in str(error).lower()
-    ):
+    elif isinstance(error, RuntimeError) and not isinstance(error, BackendError):
+        message = _error_message(error)
+        if "cuda" not in message.lower():
+            return error
         kind = "device"
     else:
         return error
-    classified = BackendError(str(error), kind=kind)
+    classified = BackendError(message, kind=kind)
     classified.__cause__ = error
     return classified
 
@@ -1803,11 +1810,12 @@ class StateBackend:
                 raise StateOwnershipError("Snapshot source registration differs")
         else:
             target = operation.allocation
-            if (
-                target is None
-                or self._live.get(target.handle._serial) is not target
-                or target.import_operation is not operation
-            ):
+            if target is None:
+                raise StateOwnershipError("Snapshot destination registration differs")
+            registered = self._live.get(target.handle._serial)
+            if registered is None or registered is not target:
+                raise StateOwnershipError("Snapshot destination registration differs")
+            if registered.import_operation is not operation:
                 raise StateOwnershipError("Snapshot destination registration differs")
 
     def _check_snapshot_destination(
