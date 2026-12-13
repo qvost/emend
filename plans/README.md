@@ -332,6 +332,13 @@ Implementation remains pending. Declared-root coverage and publication do not
 certify final descriptor close, historical exclusivity, universal failure
 retention, future assay fit or any scientific gate.
 
+[Plan 024](024-borrowed-study-progress.md) specifies a private record for
+each borrowed study. It retains completed treatments, partial answers,
+known costs and ordered failures if scoring stops before a report exists.
+The parent remains the sole owner of shared weights. The design preserves
+the existing scoring and artifact formats. Study implementation and the
+separate Plan 023 parent correction remain pending.
+
 ## Findings considered and rejected
 
 - A public serving API, UI and backend registry remain outside the accepted first research scope.
