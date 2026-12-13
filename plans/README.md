@@ -311,6 +311,16 @@ known optional pytest warnings remain recorded. Raw formatting inside model
 load, synchronization and forward paths remains part of separate custody
 corrections. These CPU controls establish no device or scientific release.
 
+[Plan 022](022-graph-cleanup-custody.md) specifies persistent graph input and
+output custody, completion before restoration and cleanup, and finalization after
+the caller's last validation. Independent source-bound design review approved
+the three-file scope and two named legacy fault-test changes. Capture termination
+uncertainty remains a separate blocker that synchronization cannot clear. The
+plan retains exact replaced storage, counts its ownership and permits cleanup
+through captured original objects. Implementation remains pending. Shared-model
+close, eager and loader custody, actual device execution and scientific gates
+remain separate work.
+
 ## Findings considered and rejected
 
 - A public serving API, UI and backend registry remain outside the accepted first research scope.
