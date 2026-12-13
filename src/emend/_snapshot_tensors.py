@@ -129,6 +129,7 @@ class _Record:
     ready: ReadyCopy | None = None
     observing: bool = False
     primary: BaseException | None = None
+    runtime_operation: _SnapshotOperation | None = None
 
 
 def _safe_error_text(error: BaseException) -> str:
@@ -322,13 +323,18 @@ class CopyOwner:
     def _failure(
         self, record: _Record | None, stage: str, error: BaseException
     ) -> None:
-        if self._runtime_operation is not None:
-            self._runtime_operation.latch()
+        operation = (
+            record.runtime_operation if record is not None else self._runtime_operation
+        )
+        if operation is not None:
+            operation.latch()
         if record is not None:
             if record.primary is None:
                 record.primary = error
             record.state = (
-                CopyState.FAILED_SAFE if record.safe else CopyState.FAILED_UNCERTAIN
+                CopyState.FAILED_SAFE
+                if record.safe and not (operation is not None and operation._unresolved)
+                else CopyState.FAILED_UNCERTAIN
             )
 
         def record_error(error: BaseException) -> None:
@@ -445,7 +451,7 @@ class CopyOwner:
             raise CopyOwnershipError("Owner is closed or has uncertain work")
         pending = PendingCopy(self, self._next)
         self._next += 1
-        record = _Record(pending)
+        record = _Record(pending, runtime_operation=operation)
         self._records[pending._serial] = record
         self._issued[pending._serial] = (pending, None)
         try:
@@ -457,7 +463,11 @@ class CopyOwner:
             else:
                 raise CopyOwnershipError("Expected a source view or ready reference")
             assert record.source is not None
+            if operation is not None:
+                operation._begin_phase("stage-source", self)
             tensors = _validate(record.source)
+            if operation is not None:
+                operation._finish_phase("stage-source", self)
             occupied = [_interval(tensor) for tensor in tensors]
             occupied.extend(
                 _interval(slot.tensor)
@@ -503,7 +513,7 @@ class CopyOwner:
             return pending
         except BaseException as error:
             self._failure(record, "stage", error)
-            if record.safe:
+            if record.safe and not (operation is not None and operation._unresolved):
                 record.source = None
                 self._settle_lease(record)
             raise
@@ -524,18 +534,25 @@ class CopyOwner:
 
     def complete(self, pending: PendingCopy) -> CopyReceipt:
         record = self._get(pending)
+        operation = record.runtime_operation
         if type(pending) is not PendingCopy:
             raise CopyOwnershipError(
                 "Completion requires the original pending reference"
             )
         if record.state in (CopyState.FAILED_SAFE, CopyState.FAILED_UNCERTAIN):
             raise CopyOwnershipError("A failed copy cannot become ready")
+        if operation is not None:
+            operation._check_work(self)
         if record.receipt is not None:
             return record.receipt
         try:
+            if operation is not None:
+                operation._check_work(self)
             self._settle(record)
             record.state = CopyState.COMPLETED
             assert record.payload is not None and record.source is not None
+            if operation is not None:
+                operation._begin_phase("copy-validation", self)
             copied, source = _validate(record.payload), _validate(record.source)
             _require(
                 all(
@@ -544,6 +561,8 @@ class CopyOwner:
                 ),
                 "Copied bytes differ",
             )
+            if operation is not None:
+                operation._finish_phase("copy-validation", self)
             record.state = CopyState.VALIDATED
             record.receipt = CopyReceipt(self, pending._serial)
             del source
@@ -562,6 +581,7 @@ class CopyOwner:
         post_observation: Callable[[], None],
     ) -> ReadyCopy:
         record = self._get(pending)
+        operation = record.runtime_operation
         if (
             type(pending) is not PendingCopy
             or type(receipt) is not CopyReceipt
@@ -569,6 +589,8 @@ class CopyOwner:
         ):
             raise CopyOwnershipError("Foreign, forged or mismatched completion receipt")
         if record.state is CopyState.READY:
+            if operation is not None:
+                operation._check_work(self)
             assert record.ready is not None
             return record.ready
         if record.state is not CopyState.VALIDATED or record.observing:
@@ -576,7 +598,11 @@ class CopyOwner:
         record.observing = True
         self._observing = True
         try:
+            if operation is not None:
+                operation._begin_phase("observation", self)
             post_observation()
+            if operation is not None:
+                operation._finish_phase("observation", self)
         except BaseException as error:
             self._failure(record, "post-observation", error)
             raise
@@ -611,12 +637,17 @@ class CopyOwner:
             raise CopyOwnershipError("Only an unleased ready copy can move")
         allocation = scope._snapshot_move_target(self, state)
         payload = record.payload
+        operation = record.runtime_operation
+        if operation is not None:
+            operation._begin_phase("move-values", self)
         fields = _validate(payload)
         if any(
             slot.tensor is not tensor
             for slot, tensor in zip(record.slots, fields, strict=True)
         ):
             raise CopyOwnershipError("Ready slots differ from the validated payload")
+        if operation is not None:
+            operation._finish_phase("move-values", self)
         handoff = _SnapshotHandoff(
             self, payload, runtime_operation=self._runtime_operation
         )
@@ -624,7 +655,11 @@ class CopyOwner:
         self._moving = True
         try:
             allocation.cache, allocation.logits = payload.cache, payload.logits
+            if operation is not None:
+                operation._begin_phase("handoff-copier", self)
             scope._check_snapshot_handoff(allocation, custody="copier")
+            if operation is not None:
+                operation._finish_phase("handoff-copier", self)
             transferred = _storage_counts(
                 (int(index == 96), tensor) for index, tensor in enumerate(fields)
             )
@@ -643,7 +678,11 @@ class CopyOwner:
                     self._records.pop(ready._serial, None)
             assert allocation.import_operation is not None
             allocation.import_operation.transferred_bytes = transferred
+            if operation is not None:
+                operation._begin_phase("handoff-allocation", self)
             scope._check_snapshot_handoff(allocation, custody="allocation")
+            if operation is not None:
+                operation._finish_phase("handoff-allocation", self)
         except BaseException:
             if handoff.custody == "copier":
                 allocation.cache = allocation.logits = None
@@ -669,12 +708,16 @@ class CopyOwner:
         if record.borrowers:
             raise CopyOwnershipError("Source storage is leased by an unfinished copy")
         try:
+            if record.runtime_operation is not None:
+                record.runtime_operation._resolve_completion()
             self._settle(record)
         except BaseException as cleanup:
             primary = record.primary
             self._failure(record, "release-completion", cleanup)
             _raise(
-                [primary, cleanup] if primary is not None else [cleanup],
+                [primary, cleanup]
+                if primary is not None and record.runtime_operation is None
+                else [cleanup],
                 "Copy and completion cleanup failed",
             )
         record.payload = None
@@ -694,7 +737,9 @@ class CopyOwner:
             _raise(
                 (
                     [record.primary]
-                    if record.primary is not None and record.primary not in failures
+                    if record.runtime_operation is None
+                    and record.primary is not None
+                    and record.primary not in failures
                     else []
                 )
                 + failures,

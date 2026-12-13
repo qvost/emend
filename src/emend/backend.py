@@ -29,6 +29,7 @@ from ._snapshot_tensors import (
     SourceView,
     _interval,
     _overlap,
+    _Record,
     _safe_error_text,
     _storage_counts,
 )
@@ -515,6 +516,36 @@ class _SnapshotSourceLease:
 
 
 @dataclass
+class _SnapshotBorrow:
+    owner: CopyOwner
+    record: _Record
+    payload: SourceView
+    saved: _SnapshotOperation
+    ready: ReadyCopy
+    active: bool = True
+
+    def settle(self) -> None:
+        if self.active:
+            if self.record.borrowers <= 0:
+                raise StateOwnershipError("Saved source borrow count differs")
+            self.record.borrowers -= 1
+            self.active = False
+
+
+@dataclass(frozen=True)
+class _SnapshotBinding:
+    weights: FrozenModel
+    model: torch.nn.Module
+    device: torch.device
+    scope: StateBackend
+    snapshots: SnapshotOwner
+    copier: CopyOwner
+    allocation: _Allocation
+    source_lease: _SnapshotSourceLease | None
+    outer: _SnapshotBorrow | None
+
+
+@dataclass
 class _SnapshotOperation:
     serial: int
     kind: Literal["save", "import"]
@@ -532,6 +563,181 @@ class _SnapshotOperation:
     allocation: _Allocation | None = None
     scope: StateBackend | None = None
     snapshots: SnapshotOwner | None = None
+    _binding: _SnapshotBinding | None = None
+    _admitted: bool = False
+    _captured_copier: CopyOwner | None = None
+    _unresolved: list[str] = field(default_factory=list)
+
+    def _owned_copier(self) -> CopyOwner:
+        return self._captured_copier or self.copier
+
+    def _admit(self, saved: _SnapshotOperation | None = None) -> None:
+        scope, snapshots = self.scope, self.snapshots
+        lease = self.source_lease
+        allocation = lease.allocation if lease is not None else self.allocation
+        if self._admitted or scope is None or snapshots is None or allocation is None:
+            raise StateOwnershipError("Snapshot runtime admission differs")
+        weights = scope._weights
+        model = weights._model
+        if model is None or weights.device != torch.device("cpu"):
+            raise CompatibilityError("Snapshot runtime requires live CPU weights")
+        outer = None
+        if saved is not None:
+            saved._check_saved(weights, snapshots)
+            assert saved.ready is not None
+            owner = saved._owned_copier()
+            payload, record = owner._borrow(saved.ready)
+            outer = _SnapshotBorrow(owner, record, payload, saved, saved.ready)
+        self._binding = _SnapshotBinding(
+            weights,
+            model,
+            weights.device,
+            scope,
+            snapshots,
+            self.copier,
+            allocation,
+            lease,
+            outer,
+        )
+        self._captured_copier = self.copier
+        self._admitted = True
+        scope._snapshot_cpu_weights = weights
+        scope._snapshot_cpu_admitted = True
+        self._check_work(self.copier)
+
+    def _check_binding(self, copier: CopyOwner) -> _SnapshotBinding:
+        binding = self._binding
+        if (
+            binding is None
+            or self.scope is not binding.scope
+            or self.snapshots is not binding.snapshots
+            or self.copier is not binding.copier
+            or copier is not binding.copier
+            or copier._runtime_operation is not self
+            or binding.scope._weights is not binding.weights
+            or binding.snapshots._weights is not binding.weights
+            or binding.snapshots._registered_weights is not binding.weights
+            or binding.weights._model is not binding.model
+        ):
+            raise StateOwnershipError("Snapshot operation registration differs")
+        if (
+            binding.weights.device != binding.device
+            or binding.device != torch.device("cpu")
+            or not binding.weights.frozen_eval
+            or any(module.training for module in binding.model.modules())
+            or any(
+                tensor.device != binding.device or tensor.requires_grad
+                for tensor in (*binding.model.parameters(), *binding.model.buffers())
+            )
+        ):
+            raise CompatibilityError("Admitted snapshot CPU weights changed")
+        return binding
+
+    def _check_work(self, copier: CopyOwner) -> None:
+        binding = self._check_binding(copier)
+        binding.scope._check_snapshot_registration(self, copier)
+
+    def _check_saved(self, weights: FrozenModel, snapshots: SnapshotOwner) -> None:
+        binding = self._check_binding(self._owned_copier())
+        if (
+            binding.weights is not weights
+            or binding.snapshots is not snapshots
+            or snapshots not in weights._snapshot_owners
+            or snapshots._closed
+            or self.status != "ready"
+            or self.ready is None
+            or self.handle is None
+            or not any(self is item for item in snapshots._operations)
+            or snapshots._revisions.get(self.origin.revision_id) is not self
+            or snapshots._get(self.handle) is not self
+            or self._unresolved
+        ):
+            raise StateOwnershipError("Saved snapshot registration differs")
+        record = binding.copier._get(self.ready)
+        if record.ready is not self.ready or record.payload is None or not record.safe:
+            raise StateOwnershipError("Saved snapshot storage differs")
+
+    def _begin_phase(self, phase: str, copier: CopyOwner) -> None:
+        self._check_work(copier)
+        if phase in self._unresolved:
+            raise StateOwnershipError("Snapshot completion is already unresolved")
+        self._unresolved.append(phase)
+
+    def _complete_phase(self, phase: str) -> None:
+        """Captured CPU work is synchronous. This method never queries a device."""
+        self._check_completion_storage()
+
+    def _check_completion_storage(self) -> None:
+        binding = self._binding
+        if binding is None or binding.device != torch.device("cpu"):
+            raise StateOwnershipError("Snapshot completion lost its CPU binding")
+        handoff = binding.allocation.handoff
+        if (
+            self.kind == "import"
+            and handoff is not None
+            and handoff.custody not in ("copier", "allocation")
+        ):
+            raise StateOwnershipError("Unknown snapshot transfer custody")
+        tensors = (
+            *binding.model.parameters(),
+            *binding.model.buffers(),
+            *_allocation_storage(binding.allocation),
+            *_operation_storage(self),
+        )
+        if any(tensor.device != binding.device for tensor in tensors):
+            raise CompatibilityError("Snapshot completion found non-CPU storage")
+
+    def _finish_phase(self, phase: str, copier: CopyOwner) -> None:
+        self._check_work(copier)
+        self._complete_phase(phase)
+        self._unresolved.remove(phase)
+
+    def _resolve_completion(self) -> None:
+        if self._binding is not None:
+            self._check_completion_storage()
+        failures: list[BaseException] = []
+        for phase in tuple(self._unresolved):
+            try:
+                self._complete_phase(phase)
+                self._unresolved.remove(phase)
+            except BaseException as error:
+                failures.append(error)
+        _snapshot_raise(failures)
+
+    def _compare_outer(self, payload: SourceView) -> None:
+        binding = self._binding
+        if binding is None or binding.outer is None or not binding.outer.active:
+            raise StateOwnershipError("Import lost its outer saved source")
+        outer = binding.outer
+        outer.saved._check_saved(binding.weights, binding.snapshots)
+        record = outer.owner._get(outer.ready)
+        if record is not outer.record or record.payload is not outer.payload:
+            raise StateOwnershipError("Saved source storage registration differs")
+        source = _validate_snapshot(outer.payload)
+        copied = _validate_snapshot(payload)
+        if any(
+            slot.tensor is not tensor
+            for slot, tensor in zip(record.slots, source, strict=True)
+        ):
+            raise StateOwnershipError("Saved source slots differ")
+        if outer.saved.origin != self.origin or any(
+            not torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+            for a, b in zip(copied, source, strict=True)
+        ):
+            raise CompatibilityError("Imported bytes or saved origin changed")
+
+    def _retire_binding(self) -> None:
+        binding = self._binding
+        if (
+            binding is not None
+            and not self._unresolved
+            and not binding.copier._records
+            and not (binding.source_lease is not None and binding.source_lease.active)
+            and not (binding.outer is not None and binding.outer.active)
+            and self.allocation is None
+            and self.ready is None
+        ):
+            self._binding = None
 
     def ledger(self) -> SnapshotOperationLedger:
         return SnapshotOperationLedger(
@@ -539,7 +745,7 @@ class _SnapshotOperation:
             self.kind,
             self.origin,
             self.status,
-            self.copier.ledger(),
+            self._owned_copier().ledger(),
             self.transferred_bytes,
             tuple(self.windows_ns),
             tuple(self.errors),
@@ -547,14 +753,17 @@ class _SnapshotOperation:
 
     def latch(self) -> None:
         self.status = "failed"
-        if self.scope is not None:
-            self.scope._snapshot_failed = True
-        if self.snapshots is not None:
-            self.snapshots._failed = True
+        binding = self._binding
+        scope = binding.scope if binding is not None else self.scope
+        snapshots = binding.snapshots if binding is not None else self.snapshots
+        if scope is not None:
+            scope._snapshot_failed = True
+        if snapshots is not None:
+            snapshots._failed = True
 
     def failure(self, stage: str, error: BaseException) -> None:
         self.latch()
-        copied = self.copier._errors[self.recorded_copy_errors :]
+        copied = self._owned_copier()._errors[self.recorded_copy_errors :]
         self.recorded_copy_errors += len(copied)
         if copied:
             self.errors.extend(copied)
@@ -584,7 +793,7 @@ def _snapshot_window(operation: _SnapshotOperation, stage: str) -> Iterator[None
 
 
 def _copy_storage(operation: _SnapshotOperation) -> Iterator[tuple[int, Tensor]]:
-    for record in operation.copier._records.values():
+    for record in operation._owned_copier()._records.values():
         for index, slot in enumerate(record.slots):
             if slot.tensor is not None:
                 yield int(index == 96), slot.tensor
@@ -626,6 +835,7 @@ class SnapshotOwner:
         self._operations: list[_SnapshotOperation] = []
         self._revisions: dict[RevisionId, _SnapshotOperation] = {}
         self._weights: FrozenModel | None = None
+        self._registered_weights: FrozenModel | None = None
         self._active = False
         self._failed = False
         self._closing = False
@@ -660,9 +870,15 @@ class SnapshotOwner:
             raise CompatibilityError(
                 "Snapshot weights must be live, frozen and in eval mode"
             )
-        if self._weights is not None and self._weights is not weights:
+        if (
+            self._weights is not None
+            and self._weights is not weights
+            or self._registered_weights is not None
+            and self._registered_weights is not weights
+        ):
             raise StateOwnershipError("Snapshot owner is bound to different weights")
         self._weights = weights
+        self._registered_weights = weights
         weights._snapshot_owners.add(self)
 
     def _get(
@@ -715,10 +931,16 @@ class SnapshotOwner:
             partial,
             self._peak,
             sum(
-                operation.source_lease is not None and operation.source_lease.active
+                (
+                    lease := operation._binding.source_lease
+                    if operation._binding
+                    else operation.source_lease
+                )
+                is not None
+                and lease.active
                 for operation in saves
             ),
-            sum(operation.copier.ledger().lent_copies for operation in saves),
+            sum(operation._owned_copier().ledger().lent_copies for operation in saves),
             self._closed,
             tuple(
                 error for operation in self._operations for error in operation.errors
@@ -734,12 +956,19 @@ class SnapshotOwner:
         self._active = True
         try:
             with _snapshot_window(operation, "release"):
-                operation.copier.close()
-            operation.ready = None
-            operation.status = "released"
+                scope = (
+                    operation._binding.scope if operation._binding else operation.scope
+                )
+                if scope is not None:
+                    scope._cleanup_snapshot_operation(operation)
+                else:
+                    operation._owned_copier().close()
+            if operation.status != "failed":
+                operation.status = "released"
         except BaseException as error:
             self._failed = True
-            operation.failure("release", error)
+            if scope is None:
+                operation.failure("release", error)
             raise
         finally:
             self._active = False
@@ -756,17 +985,20 @@ class SnapshotOwner:
             self._operations, key=lambda item: item.kind != "import"
         ):
             try:
-                if operation.scope is not None:
-                    operation.scope._cleanup_snapshot_operation(operation)
+                scope = (
+                    operation._binding.scope if operation._binding else operation.scope
+                )
+                if scope is not None:
+                    scope._cleanup_snapshot_operation(operation)
                 else:
-                    operation.copier.close()
+                    operation._owned_copier().close()
                 if operation.kind == "save":
                     operation.ready = None
                     if operation.status != "failed":
                         operation.status = "released"
             except BaseException as error:
                 self._failed = True
-                if operation.scope is None:
+                if scope is None:
                     operation.failure("release", error)
                 failures.append(error)
         self._active = False
@@ -776,11 +1008,18 @@ class SnapshotOwner:
             and not ledger.live_bytes.total
             and not ledger.source_leases
             and not ledger.lent_copies
+            and not any(
+                operation._binding is not None for operation in self._operations
+            )
         ):
             self._closed = True
+            if self._registered_weights is not None:
+                self._registered_weights._snapshot_owners.discard(self)
+                self._registered_weights = None
             if self._weights is not None:
                 self._weights._snapshot_owners.discard(self)
-        _snapshot_raise(failures)
+        if failures:
+            raise BaseExceptionGroup("Snapshot owner cleanup failed", failures)
 
 
 @dataclass
@@ -866,19 +1105,49 @@ def _storage_overlap(first: tuple[str, int, int], second: tuple[str, int, int]) 
     )
 
 
-def _allocation_storage(allocation: _Allocation) -> Iterator[Tensor]:
-    yield from allocation.partial
+def _allocation_copy_storage(allocation: _Allocation) -> Iterator[tuple[int, Tensor]]:
+    yield from ((0, tensor) for tensor in allocation.partial)
     if allocation.cache is not None:
-        yield from _state_tensors(allocation.cache)
+        yield from ((0, tensor) for tensor in _state_tensors(allocation.cache))
     if allocation.logits is not None:
-        yield allocation.logits
+        yield 1, allocation.logits
     if allocation.handoff is not None:
-        yield from _state_tensors(allocation.handoff.payload.cache)
-        yield allocation.handoff.payload.logits
+        yield from (
+            (0, tensor) for tensor in _state_tensors(allocation.handoff.payload.cache)
+        )
+        yield 1, allocation.handoff.payload.logits
 
 
-def _operation_storage(operation: _SnapshotOperation) -> Iterator[Tensor]:
-    records = list(operation.copier._records.values())
+def _allocation_storage(allocation: _Allocation) -> Iterator[Tensor]:
+    yield from (tensor for _, tensor in _allocation_copy_storage(allocation))
+
+
+def _operation_allocation(operation: _SnapshotOperation) -> _Allocation | None:
+    binding = operation._binding
+    if binding is None:
+        return operation.allocation
+    if operation.kind == "import" or (
+        binding.source_lease is not None and binding.source_lease.active
+    ):
+        return binding.allocation
+    return None
+
+
+def _operation_storage(
+    operation: _SnapshotOperation,
+    *,
+    destination: bool = True,
+    exclude_allocation: _Allocation | None = None,
+) -> Iterator[Tensor]:
+    records = list(operation._owned_copier()._records.values()) if destination else []
+    binding = operation._binding
+    allocation = _operation_allocation(operation)
+    if allocation is not None and allocation is not exclude_allocation:
+        yield from _allocation_storage(allocation)
+    if binding is not None and binding.outer is not None and binding.outer.active:
+        records.append(binding.outer.record)
+        yield from _state_tensors(binding.outer.payload.cache)
+        yield binding.outer.payload.logits
     seen: set[int] = set()
     while records:
         record = records.pop()
@@ -1290,6 +1559,8 @@ class StateBackend:
         self._snapshot_failed = False
         self._snapshot_operations: list[_SnapshotOperation] = []
         self._snapshot_peak = 0
+        self._snapshot_cpu_weights: FrozenModel | None = None
+        self._snapshot_cpu_admitted = False
         weights._scopes.add(self)
 
     @property
@@ -1357,6 +1628,12 @@ class StateBackend:
                     if operation.kind == "import"
                     for item in _copy_storage(operation)
                 ),
+                *(
+                    item
+                    for operation in self._snapshot_operations
+                    if (allocation := _operation_allocation(operation)) is not None
+                    for item in _allocation_copy_storage(allocation)
+                ),
             )
         )
         return storage.state, storage.readout
@@ -1365,9 +1642,14 @@ class StateBackend:
         if self._snapshot_active or self._snapshot_failed:
             raise StateOwnershipError("Snapshot work is active or failed in this scope")
         if allocation is not None and any(
-            operation.source_lease is not None
-            and operation.source_lease.active
-            and operation.source_lease.allocation is allocation
+            (
+                lease := operation._binding.source_lease
+                if operation._binding
+                else operation.source_lease
+            )
+            is not None
+            and lease.active
+            and lease.allocation is allocation
             for operation in self._snapshot_operations
         ):
             raise StateOwnershipError("Source allocation is leased by a snapshot copy")
@@ -1381,7 +1663,11 @@ class StateBackend:
             raise StateOwnershipError("Snapshot scope is closed or leased")
         if any(
             operation.kind == "import"
-            and (operation.copier._records or operation.allocation is not None)
+            and (
+                operation._owned_copier()._records
+                or operation.allocation is not None
+                or operation._unresolved
+            )
             for operation in self._snapshot_operations
         ):
             raise StateOwnershipError("Scope has an unfinished snapshot import")
@@ -1393,6 +1679,8 @@ class StateBackend:
     ) -> _Allocation:
         allocation = self._get(state)
         operation = allocation.import_operation
+        if operation is not None and operation._admitted:
+            operation._check_work(copier)
         if (
             self._weights.device != torch.device("cpu")
             or not self._weights.frozen_eval
@@ -1430,10 +1718,14 @@ class StateBackend:
 
         def pending(items: Iterable[_SnapshotOperation]) -> Iterator[Tensor]:
             for item in items:
-                if item is operation or id(item) in seen:
+                if id(item) in seen:
                     continue
                 seen.add(id(item))
-                yield from _operation_storage(item)
+                yield from _operation_storage(
+                    item,
+                    destination=item is not operation,
+                    exclude_allocation=allocation,
+                )
 
         for scope in self._weights._scopes:
             for other in scope._live.values():
@@ -1472,6 +1764,14 @@ class StateBackend:
     def _check_snapshot_registration(
         self, operation: _SnapshotOperation, copier: CopyOwner
     ) -> None:
+        if operation._admitted:
+            binding = operation._check_binding(copier)
+            if (
+                operation.source_lease is not binding.source_lease
+                or operation.kind == "import"
+                and operation.allocation is not binding.allocation
+            ):
+                raise StateOwnershipError("Snapshot operation registration differs")
         snapshots = operation.snapshots
         if (
             operation.scope is not self
@@ -1553,50 +1853,110 @@ class StateBackend:
         elif donor or operation.copier._records or operation.copier._issued:
             raise StateOwnershipError("Retired donor retains transfer references")
         self._check_storage_disjoint(fields, operation=operation, allocation=allocation)
+        if operation._admitted:
+            operation._compare_outer(handoff.payload)
 
     def _cleanup_snapshot_operation(self, operation: _SnapshotOperation) -> None:
-        was_active = self._snapshot_active
-        self._snapshot_active = True
+        binding = operation._binding
+        scope = binding.scope if binding is not None else self
+        was_active = scope._snapshot_active
+        scope._snapshot_active = True
+        copier = operation._owned_copier()
+        allocation = binding.allocation if binding is not None else operation.allocation
         try:
             failures: list[BaseException] = []
+            completion_safe = False
             try:
                 with _snapshot_window(operation, "release"):
-                    operation.copier.close()
+                    operation._resolve_completion()
+                    if not operation._admitted and (
+                        operation.kind == "import"
+                        and allocation is not None
+                        and allocation.handoff is not None
+                        and allocation.handoff.custody not in ("copier", "allocation")
+                    ):
+                        raise StateOwnershipError("Unknown snapshot transfer custody")
+                    completion_safe = True
+                    copier.close()
             except BaseException as error:
                 operation.failure("release", error)
                 failures.append(error)
-            lease = operation.source_lease
-            if (
-                lease is not None
-                and lease.active
+            safe = (
+                completion_safe
+                and not operation._unresolved
                 and all(
                     record.safe
                     and record.source is None
                     and record.source_record is None
-                    for record in operation.copier._records.values()
+                    for record in copier._records.values()
                 )
-            ):
-                lease.settle()
-                operation.source_lease = None
-            allocation = operation.allocation
+            )
+            lease = (
+                binding.source_lease if binding is not None else operation.source_lease
+            )
+            if safe and lease is not None and lease.active:
+                try:
+                    if (
+                        scope._live.get(lease.allocation.handle._serial)
+                        is not lease.allocation
+                    ):
+                        scope._dispose(lease.allocation)
+                    lease.settle()
+                    operation.source_lease = None
+                except BaseException as error:
+                    operation.failure("release", error)
+                    failures.append(error)
+                    safe = False
             if (
-                operation.kind == "import"
+                safe
+                and operation.kind == "import"
                 and operation.status != "moved"
                 and allocation is not None
             ):
                 handoff = allocation.handoff
-                if handoff is None or handoff.custody == "allocation":
+                if handoff is not None and handoff.custody not in (
+                    "copier",
+                    "allocation",
+                ):
+                    custody_error = StateOwnershipError(
+                        "Unknown snapshot transfer custody"
+                    )
+                    operation.failure("release", custody_error)
+                    failures.append(custody_error)
+                    safe = False
+                elif (
+                    handoff is None
+                    or handoff.custody == "allocation"
+                    or not copier._records
+                ):
                     try:
-                        self._dispose(allocation)
-                        self._live.pop(allocation.handle._serial, None)
-                        self._released.add(allocation.handle._serial)
+                        scope._dispose(allocation)
+                        if scope._live.get(allocation.handle._serial) is allocation:
+                            scope._live.pop(allocation.handle._serial)
+                            scope._released.add(allocation.handle._serial)
                         operation.allocation = None
                     except BaseException as error:
                         operation.failure("release", error)
                         failures.append(error)
+                        safe = False
+            if (
+                safe
+                and binding is not None
+                and binding.outer is not None
+                and not copier._records
+                and operation.allocation is None
+            ):
+                try:
+                    binding.outer.settle()
+                except BaseException as error:
+                    operation.failure("release", error)
+                    failures.append(error)
+            if not copier._records and not operation._unresolved:
+                operation.ready = None
+            operation._retire_binding()
             _snapshot_raise(failures)
         finally:
-            self._snapshot_active = was_active
+            scope._snapshot_active = was_active
 
     def _snapshot_failure(
         self,
@@ -1605,8 +1965,13 @@ class StateBackend:
         primary: BaseException,
     ) -> None:
         self._snapshot_failed = snapshots._failed = True
-        if operation.allocation is not None:
-            operation.allocation.clear_origin()
+        allocation = (
+            operation._binding.allocation
+            if operation._binding
+            else operation.allocation
+        )
+        if operation.kind == "import" and allocation is not None:
+            allocation.clear_origin()
         operation.failure(operation.stage, primary)
         failures = [primary]
         for observe in (snapshots.ledger, self.snapshot_ledger, self._record_peak):
@@ -1618,15 +1983,7 @@ class StateBackend:
         try:
             self._cleanup_snapshot_operation(operation)
         except BaseException as error:
-            cleanup = list(_snapshot_leaves(error))
-            original = list(_snapshot_leaves(primary))
-            # CopyOwner prepends its saved primary to cleanup failures. Keep
-            # each cleanup event, including reuse of the same exception object.
-            if len(cleanup) > len(original) and all(
-                a is b for a, b in zip(cleanup[: len(original)], original, strict=True)
-            ):
-                cleanup = cleanup[len(original) :]
-            failures.extend(cleanup)
+            failures.extend(_snapshot_leaves(error))
         _snapshot_raise(failures)
 
     def save_snapshot(
@@ -1644,8 +2001,6 @@ class StateBackend:
             raise StateOwnershipError(
                 "Revision already reserved or four-revision limit reached"
             )
-        self.validate(state, retained_tokens=expected.cursor)
-        self.validate_origin(state, expected=expected)
         allocation = self._get(state)
         if allocation.logits is None or allocation.cache is None:
             raise CompatibilityError("Snapshot source must have a complete readout")
@@ -1655,7 +2010,15 @@ class StateBackend:
         self._snapshot_operations.append(operation)
         self._snapshot_active = snapshots._active = True
         try:
+            operation._admit()
             with _snapshot_window(operation, "save"):
+                with _snapshot_window(operation, "validation"):
+                    operation._begin_phase("producer", operation.copier)
+                    operation._finish_phase("producer", operation.copier)
+                    operation._begin_phase("source-value", operation.copier)
+                    self.validate(state, retained_tokens=expected.cursor)
+                    self.validate_origin(state, expected=expected)
+                    operation._finish_phase("source-value", operation.copier)
                 with _snapshot_window(operation, "stage"):
                     pending = operation.copier.stage(
                         SourceView(allocation.cache, allocation.logits, state.cursor)
@@ -1668,6 +2031,8 @@ class StateBackend:
                         pending, receipt, post_observation=post_observation
                     )
                 with _snapshot_window(operation, "validation"):
+                    operation._begin_phase("final-save", operation.copier)
+                    self._check_snapshot_registration(operation, operation.copier)
                     snapshots._expected(revision, expected)
                     self.validate(state, retained_tokens=expected.cursor)
                     self.validate_origin(state, expected=expected)
@@ -1697,6 +2062,7 @@ class StateBackend:
                         raise CompatibilityError(
                             "Source bytes changed during snapshot observation"
                         )
+                    operation._finish_phase("final-save", operation.copier)
                 operation.ready = ready
                 operation.handle = SnapshotHandle(snapshots._owner, operation.serial)
                 operation.status = "ready"
@@ -1723,6 +2089,7 @@ class StateBackend:
         saved = snapshots._get(snapshot)
         if saved.origin != expected or saved.ready is None:
             raise CompatibilityError("Snapshot has a different saved origin")
+        saved._check_saved(self._weights, snapshots)
         allocation = self._register(expected.cursor)
         operation = snapshots._register("import", expected)
         operation.scope, operation.allocation = self, allocation
@@ -1730,6 +2097,7 @@ class StateBackend:
         self._snapshot_operations.append(operation)
         self._snapshot_active = snapshots._active = True
         try:
+            operation._admit(saved)
             with _snapshot_window(operation, "import"):
                 with _snapshot_window(operation, "stage"):
                     pending = operation.copier.stage(saved.ready)
@@ -1742,6 +2110,7 @@ class StateBackend:
                         pending, receipt, post_observation=post_observation
                     )
                 with _snapshot_window(operation, "validation"):
+                    operation._check_work(operation.copier)
                     snapshots._expected(revision, expected)
                     if saved.origin != expected:
                         raise CompatibilityError(
@@ -1755,13 +2124,20 @@ class StateBackend:
                         ready, scope=self, state=allocation.handle
                     )
                 with _snapshot_window(operation, "validation"):
+                    operation._begin_phase("final-import", operation.copier)
+                    self._check_snapshot_handoff(allocation, custody="allocation")
                     self.validate(allocation.handle, retained_tokens=expected.cursor)
                     allocation.origin = saved.origin
                     self.validate_origin(allocation.handle, expected=expected)
+                    operation._finish_phase("final-import", operation.copier)
                 operation.transferred_bytes = operation.copier.ledger().allocated_bytes
                 allocation.handoff = None
                 operation.allocation = None
+                assert operation._binding is not None
+                assert operation._binding.outer is not None
+                operation._binding.outer.settle()
                 operation.status = "moved"
+                operation._retire_binding()
                 return allocation.handle
         except BaseException as error:
             self._snapshot_failure(snapshots, operation, error)
@@ -1781,13 +2157,9 @@ class StateBackend:
                 if operation.status == "moved":
                     continue
                 yield from _copy_storage(operation)
-                allocation = operation.allocation
-                if allocation is not None and allocation.handoff is not None:
-                    yield from (
-                        (0, tensor)
-                        for tensor in _state_tensors(allocation.handoff.payload.cache)
-                    )
-                    yield 1, allocation.handoff.payload.logits
+                allocation = _operation_allocation(operation)
+                if allocation is not None:
+                    yield from _allocation_copy_storage(allocation)
 
         live = _storage_counts(storage())
         self._snapshot_peak = max(self._snapshot_peak, live.total)
@@ -1811,7 +2183,7 @@ class StateBackend:
     def ledger(self) -> MemoryLedger:
         states, readouts = self._owned_bytes()
         self._record_peak()
-        cuda = self._weights.device.type == "cuda"
+        cuda = not self._snapshot_cpu_admitted and self._weights.device.type == "cuda"
         if cuda and not self._closed:
             self._cuda_peak_allocated = max(
                 self._cuda_peak_allocated,
@@ -2329,9 +2701,14 @@ class StateBackend:
             raise StateOwnershipError("Cannot release state during a token graph lease")
         allocation = self._get(state, for_release=True)
         if any(
-            operation.source_lease is not None
-            and operation.source_lease.active
-            and operation.source_lease.allocation is allocation
+            (
+                lease := operation._binding.source_lease
+                if operation._binding
+                else operation.source_lease
+            )
+            is not None
+            and lease.active
+            and lease.allocation is allocation
             for operation in self._snapshot_operations
         ):
             raise StateOwnershipError("Cannot release a leased snapshot source")
@@ -2340,6 +2717,7 @@ class StateBackend:
             self._cleanup_snapshot_operation(operation)
             if state._serial in self._released:
                 return
+            raise StateOwnershipError("Snapshot import custody remains unresolved")
         allocation.clear_origin()
         if operation is None:
             self._dispose(allocation)
@@ -2363,17 +2741,31 @@ class StateBackend:
             allocation.import_operation.allocation = None
 
     def close(self) -> None:
-        self._close_owned(self.ledger)
+        if self._snapshot_cpu_admitted:
+            self._close_cpu_snapshot_storage()
+        else:
+            self._close_owned(self.ledger)
 
     def _cpu_snapshot_close(self, snapshots: SnapshotOwner) -> None:
         """Dispose admitted CPU storage without querying a changed device setting."""
         if self._closed:
             return
+        bindings = [
+            operation._binding
+            for operation in self._snapshot_operations
+            if operation._binding is not None
+        ]
+        weights = self._snapshot_cpu_weights or (
+            bindings[0].weights if bindings else self._weights
+        )
         if (
-            snapshots._weights is not self._weights
-            or snapshots not in self._weights._snapshot_owners
+            snapshots._registered_weights is not weights
+            or snapshots not in weights._snapshot_owners
         ):
             raise StateOwnershipError("CPU cleanup requires its admitted context")
+        self._close_cpu_snapshot_storage()
+
+    def _close_cpu_snapshot_storage(self) -> None:
         if self._graph is not None or self._use_graph:
             raise CompatibilityError("CPU cleanup cannot release graph storage")
 
@@ -2388,7 +2780,7 @@ class StateBackend:
                     yield from _state_tensors(allocation.handoff.payload.cache)
                     yield allocation.handoff.payload.logits
             for operation in self._snapshot_operations:
-                yield from (tensor for _, tensor in _copy_storage(operation))
+                yield from _operation_storage(operation)
 
         if any(tensor.device.type != "cpu" for tensor in owned_tensors()):
             raise CompatibilityError("CPU cleanup found non-CPU owned storage")
@@ -2402,6 +2794,14 @@ class StateBackend:
         if self._leased:
             raise StateOwnershipError("Cannot close a leased token graph workspace")
         self._closing = True
+        registered_weights = {self._weights}
+        if self._snapshot_cpu_weights is not None:
+            registered_weights.add(self._snapshot_cpu_weights)
+        registered_weights.update(
+            operation._binding.weights
+            for operation in self._snapshot_operations
+            if operation._binding is not None
+        )
         failures: list[BaseException] = []
         for operation in self._snapshot_operations:
             if operation.kind == "import" and operation.status != "moved":
@@ -2430,11 +2830,18 @@ class StateBackend:
         snapshot_storage = any(
             operation.kind == "import"
             and (
-                operation.copier.ledger().live_bytes.total
-                or operation.copier.ledger().borrowed_sources
+                operation._owned_copier().ledger().live_bytes.total
+                or operation._owned_copier().ledger().borrowed_sources
+                or operation._unresolved
+                or operation._binding is not None
             )
-            or operation.source_lease is not None
-            and operation.source_lease.active
+            or (
+                lease := operation._binding.source_lease
+                if operation._binding
+                else operation.source_lease
+            )
+            is not None
+            and lease.active
             for operation in self._snapshot_operations
         )
         if (
@@ -2443,7 +2850,9 @@ class StateBackend:
             and (self._graph is None or self._graph.closed)
         ):
             self._closed = True
-            self._weights._scopes.discard(self)
+            for weights in registered_weights:
+                weights._scopes.discard(self)
+            self._snapshot_cpu_weights = None
         if failures:
             raise BaseExceptionGroup("State scope cleanup failed", failures)
 

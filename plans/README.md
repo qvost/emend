@@ -278,14 +278,21 @@ its declared failure limit and remains read-only. Its failures, coordinator
 static corrections and optional CPU warnings remain recorded. CPU admission,
 graph execution policy and all scientific gates remain unchanged.
 
-[Plan 020](020-snapshot-completion-custody.md) specifies private CPU completion
-ordering and retained source custody on the accepted Plan 019 source. It
-registers producer and validation obligations before tensor work, binds the
-exact weights, model and device, and retains an outer import borrow through
-observation, final byte checks and transfer. Cleanup may retry safety and
-disposal while failures remain latched. Independent source-bound design review
-approved the complete four-file CPU plan. Implementation remains pending.
-Graph cleanup, CUDA completion and scientific gates remain separate.
+[Plan 020](020-snapshot-completion-custody.md) tracks CPU completion before
+producer and validation work and retains the exact weights, model, device and
+storage owners. An outer import borrow protects the saved payload through
+observation, final raw-bit comparisons and transfer. Cleanup retries safety and
+disposal while operation failures remain latched. Independent review corrected
+captured storage accounting, cleanup registration, unknown custody and repeated
+error handling. Final review approved the four implementation and test files.
+Coordinator checks passed 58 completion controls, 63 copier controls, 50 selected
+backend cases and the required 249 workspace controls, strict three-file mypy,
+Ruff, formatting and complete patch whitespace checks. The original worker and
+first coordinator correction task stopped at their declared failure limits and
+remain read-only. Their failures and the final task's owner-close correction
+remain recorded. Public ledger schemas and existing scientific policy are
+unchanged. These synthetic CPU controls establish no model parity, CUDA
+completion, graph cleanup, assay fit or scientific gate.
 
 ## Findings considered and rejected
 

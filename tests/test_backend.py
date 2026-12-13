@@ -2517,7 +2517,7 @@ def test_cpu_snapshot_runtime_guards_survive_complete_and_overlap_is_counted() -
 
     def import_observe() -> None:
         context, scope_ledger = snapshots.ledger(), target.ledger()
-        assert context.lent_copies == 0
+        assert context.lent_copies == 1
         assert target.snapshot_ledger().operations[-1].copy.borrowed_sources == 0
         assert (
             context.live_bytes.total
@@ -2913,7 +2913,7 @@ def test_cpu_snapshot_runtime_uncertain_stage_is_discoverable_after_scope_close(
         with pytest.raises(StateOwnershipError):
             scope._advance_scratch(scope._get(state), (9,))
     else:
-        assert snapshots.ledger().lent_copies == 1
+        assert snapshots.ledger().lent_copies == 2
         assert saved is not None
         with pytest.raises(CopyOwnershipError):
             snapshots.release(saved)
