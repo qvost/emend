@@ -294,6 +294,15 @@ remain recorded. Public ledger schemas and existing scientific policy are
 unchanged. These synthetic CPU controls establish no model parity, CUDA
 completion, graph cleanup, assay fit or scientific gate.
 
+[Plan 021](021-error-message-retention.md) specifies safe message formatting in
+the answer wrapper and execution-error classifier. It preserves complete
+printable messages, original causes, partial answer IDs and ordered grouped
+failures when an exception's text conversion raises. Independent source-bound
+design review approved the two-file CPU plan. Implementation remains pending.
+Raw formatting inside model load, synchronization and forward paths remains
+part of their separate custody corrections. No device or scientific release
+follows from this design.
+
 ## Findings considered and rejected
 
 - A public serving API, UI and backend registry remain outside the accepted first research scope.
