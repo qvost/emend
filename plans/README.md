@@ -262,14 +262,21 @@ The cache configuration warning and original static failures remain recorded.
 Production files and existing fixtures remain unchanged. Real-model parity,
 CUDA, resource fit and scientific gates remain pending.
 
-[Plan 019](019-snapshot-workspace-storage.md) specifies storage checks before
-snapshot copies and workspace restoration or export. One ownership enumeration
-covers shared parameters and buffers, ordinary and partial allocations, saved
-snapshots, pending copies, handoffs and other workspaces. Independent design
-review approved the three-file CPU scope after adding immutable weight storage
-and explicit empty-interval handling. Plan 018 must reach a source-bound terminal
-delivery before production integration. Implementation and scientific gates
-remain pending. CPU admission and graph execution policy remain unchanged.
+[Plan 019](019-snapshot-workspace-storage.md) checks full device-qualified storage
+intervals before snapshot copies and workspace restoration or export. Ownership
+includes shared parameters and buffers, partial allocations, retained source and
+revision payloads, pending copies, handoffs and all workspace tensors. Empty
+intervals do not overlap, and adjacent intervals remain valid. Independent
+review found missing retained-source references and registration checks at copy
+and handoff boundaries. The corrections preserve the exact runtime binding
+across allocation and protect saved storage after its source scope closes.
+Coordinator checks passed 249 workspace controls, 63 copier controls, 50 selected
+backend cases and 11 independent recomputation cases, strict three-file mypy,
+Ruff, formatting and complete patch whitespace checks. The recomputation rerun
+is separate from Plan 018's original evidence. The original worker stopped at
+its declared failure limit and remains read-only. Its failures, coordinator
+static corrections and optional CPU warnings remain recorded. CPU admission,
+graph execution policy and all scientific gates remain unchanged.
 
 ## Findings considered and rejected
 

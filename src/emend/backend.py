@@ -10,7 +10,7 @@ import hashlib
 import importlib.metadata
 import json
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -570,6 +570,7 @@ class _SnapshotHandoff:
     copier: CopyOwner
     payload: SourceView
     custody: Literal["copier", "allocation"] = "copier"
+    runtime_operation: _SnapshotOperation | None = None
 
 
 @contextmanager
@@ -852,6 +853,48 @@ def _state_tensors(cache: Cache) -> Iterator[Tensor]:
                         yield tensor
 
 
+def _storage_interval(tensor: Tensor) -> tuple[str, int, int]:
+    return str(tensor.device), *_interval(tensor)
+
+
+def _storage_overlap(first: tuple[str, int, int], second: tuple[str, int, int]) -> bool:
+    return (
+        first[0] == second[0]
+        and first[1] < first[2]
+        and second[1] < second[2]
+        and _overlap((first[1], first[2]), (second[1], second[2]))
+    )
+
+
+def _allocation_storage(allocation: _Allocation) -> Iterator[Tensor]:
+    yield from allocation.partial
+    if allocation.cache is not None:
+        yield from _state_tensors(allocation.cache)
+    if allocation.logits is not None:
+        yield allocation.logits
+    if allocation.handoff is not None:
+        yield from _state_tensors(allocation.handoff.payload.cache)
+        yield allocation.handoff.payload.logits
+
+
+def _operation_storage(operation: _SnapshotOperation) -> Iterator[Tensor]:
+    records = list(operation.copier._records.values())
+    seen: set[int] = set()
+    while records:
+        record = records.pop()
+        if id(record) in seen:
+            continue
+        seen.add(id(record))
+        yield from (slot.tensor for slot in record.slots if slot.tensor is not None)
+        # Source and payload references can survive changes to ordinary owners.
+        for payload in (record.payload, record.source):
+            if payload is not None:
+                yield from _state_tensors(payload.cache)
+                yield payload.logits
+        if record.source_record is not None:
+            records.append(record.source_record)
+
+
 class _TokenGraph:
     """One scope's static storage and graphs. Durable snapshots never borrow it."""
 
@@ -908,6 +951,7 @@ class _TokenGraph:
             layer._seen_tokens = cursor
 
     def _restore(self, source: Cache) -> None:
+        self.scope._check_workspace_storage(self)
         for destination, value in zip(self.static, _state_tensors(source), strict=True):
             destination.copy_(value)
         self._bind(source.get_seq_length())
@@ -1127,6 +1171,7 @@ class _TokenGraph:
     def enter(self, source: Cache) -> None:
         if self.closed or self.failed or not self.ready:
             raise StateOwnershipError("Token graph workspace is unavailable")
+        self.scope._check_workspace_storage(self)
         self._restore(source)
         self.scope._validate_cache(self.cache, self.cursor, check_finite=False)
         self.scope._check_workspace_storage(self)
@@ -1369,6 +1414,110 @@ class StateBackend:
             )
         return allocation
 
+    def _occupied_storage(
+        self,
+        *,
+        operation: _SnapshotOperation | None = None,
+        allocation: _Allocation | None = None,
+        workspace: _TokenGraph | None = None,
+    ) -> Iterator[Tensor]:
+        model = self._weights._model
+        if model is None:
+            raise StateOwnershipError("Shared weights are closed")
+        yield from model.parameters()
+        yield from model.buffers()
+        seen: set[int] = set()
+
+        def pending(items: Iterable[_SnapshotOperation]) -> Iterator[Tensor]:
+            for item in items:
+                if item is operation or id(item) in seen:
+                    continue
+                seen.add(id(item))
+                yield from _operation_storage(item)
+
+        for scope in self._weights._scopes:
+            for other in scope._live.values():
+                if other is not allocation:
+                    yield from _allocation_storage(other)
+            other_workspace = scope._graph
+            if other_workspace is not None and other_workspace is not workspace:
+                yield from other_workspace.tensors()
+                yield from other_workspace.tensors(readout=True)
+            yield from pending(scope._snapshot_operations)
+        for owner in self._weights._snapshot_owners:
+            yield from pending(owner._operations)
+            yield from pending(owner._revisions.values())
+
+    def _check_storage_disjoint(
+        self,
+        tensors: Iterable[Tensor],
+        *,
+        operation: _SnapshotOperation | None = None,
+        allocation: _Allocation | None = None,
+        workspace: _TokenGraph | None = None,
+    ) -> None:
+        occupied = tuple(
+            _storage_interval(tensor)
+            for tensor in self._occupied_storage(
+                operation=operation, allocation=allocation, workspace=workspace
+            )
+        )
+        if any(
+            _storage_overlap(interval, previous)
+            for interval in map(_storage_interval, tensors)
+            for previous in occupied
+        ):
+            raise StateOwnershipError("Storage aliases an unrelated live owner")
+
+    def _check_snapshot_registration(
+        self, operation: _SnapshotOperation, copier: CopyOwner
+    ) -> None:
+        snapshots = operation.snapshots
+        if (
+            operation.scope is not self
+            or operation.copier is not copier
+            or copier._runtime_operation is not operation
+            or self not in self._weights._scopes
+            or self._closed
+            or not self._snapshot_active
+            or operation.status != "pending"
+            or not any(operation is item for item in self._snapshot_operations)
+            or snapshots is None
+            or snapshots._weights is not self._weights
+            or snapshots not in self._weights._snapshot_owners
+            or not snapshots._active
+            or not any(operation is item for item in snapshots._operations)
+        ):
+            raise StateOwnershipError("Snapshot operation registration differs")
+        if operation.kind == "save":
+            lease = operation.source_lease
+            if (
+                lease is None
+                or not lease.active
+                or lease.scope is not self
+                or self._live.get(lease.allocation.handle._serial)
+                is not lease.allocation
+                or snapshots._revisions.get(operation.origin.revision_id)
+                is not operation
+            ):
+                raise StateOwnershipError("Snapshot source registration differs")
+        else:
+            target = operation.allocation
+            if (
+                target is None
+                or self._live.get(target.handle._serial) is not target
+                or target.import_operation is not operation
+            ):
+                raise StateOwnershipError("Snapshot destination registration differs")
+
+    def _check_snapshot_destination(
+        self, operation: _SnapshotOperation, copier: CopyOwner, tensor: Tensor
+    ) -> None:
+        self._check_snapshot_registration(operation, copier)
+        if not any(tensor is item for _, item in _copy_storage(operation)):
+            raise StateOwnershipError("Snapshot destination is not registered")
+        self._check_storage_disjoint((tensor,), operation=operation)
+
     def _check_snapshot_handoff(
         self, allocation: _Allocation, *, custody: Literal["copier", "allocation"]
     ) -> None:
@@ -1384,6 +1533,14 @@ class StateBackend:
             or allocation.logits is not handoff.payload.logits
         ):
             raise StateOwnershipError("Snapshot transfer custody differs")
+        if (
+            handoff.runtime_operation is not None
+            or operation.snapshots is not None
+            or operation.copier._runtime_operation is not None
+        ):
+            if handoff.runtime_operation is not operation:
+                raise StateOwnershipError("Snapshot handoff registration differs")
+            self._check_snapshot_registration(operation, operation.copier)
         fields = _validate_snapshot(handoff.payload)
         self._validate_cache(allocation.cache, allocation.handle.cursor)
         donor = tuple(_copy_storage(operation))
@@ -1395,25 +1552,7 @@ class StateBackend:
                 raise StateOwnershipError("Donor does not own every transfer field")
         elif donor or operation.copier._records or operation.copier._issued:
             raise StateOwnershipError("Retired donor retains transfer references")
-        occupied = [
-            _interval(tensor)
-            for scope in self._weights._scopes
-            for other in scope._live.values()
-            if other is not allocation
-            for tensor in (
-                *other.partial,
-                *(_state_tensors(other.cache) if other.cache is not None else ()),
-                *((other.logits,) if other.logits is not None else ()),
-            )
-        ]
-        if any(
-            _overlap(_interval(tensor), previous)
-            for tensor in fields
-            for previous in occupied
-        ):
-            raise StateOwnershipError(
-                "Imported storage aliases another backend allocation"
-            )
+        self._check_storage_disjoint(fields, operation=operation, allocation=allocation)
 
     def _cleanup_snapshot_operation(self, operation: _SnapshotOperation) -> None:
         was_active = self._snapshot_active
@@ -1538,13 +1677,22 @@ class StateBackend:
                     original = _validate_snapshot(
                         SourceView(allocation.cache, allocation.logits, state.cursor)
                     )
-                    saved = operation.copier._get(ready).payload
+                    self._check_snapshot_registration(operation, operation.copier)
+                    record = operation.copier._get(ready)
+                    saved = record.payload
                     assert saved is not None
+                    fields = _validate_snapshot(saved)
+                    if any(
+                        slot.tensor is not tensor
+                        for slot, tensor in zip(record.slots, fields, strict=True)
+                    ):
+                        raise StateOwnershipError(
+                            "Saved slots differ from the validated payload"
+                        )
+                    self._check_storage_disjoint(fields, operation=operation)
                     if any(
                         not torch.equal(a.view(torch.uint8), b.view(torch.uint8))
-                        for a, b in zip(
-                            original, _validate_snapshot(saved), strict=True
-                        )
+                        for a, b in zip(original, fields, strict=True)
                     ):
                         raise CompatibilityError(
                             "Source bytes changed during snapshot observation"
@@ -1599,6 +1747,9 @@ class StateBackend:
                         raise CompatibilityError(
                             "Saved origin changed during observation"
                         )
+                    if snapshots._get(snapshot) is not saved:
+                        raise StateOwnershipError("Saved snapshot registration differs")
+                    self._check_snapshot_registration(operation, operation.copier)
                 with _snapshot_window(operation, "transfer"):
                     operation.copier._move_ready(
                         ready, scope=self, state=allocation.handle
@@ -1915,31 +2066,10 @@ class StateBackend:
                 raise CompatibilityError("Layer device metadata differs")
 
     def _check_workspace_storage(self, workspace: _TokenGraph) -> None:
-        def pointers(tensors: Iterator[Tensor]) -> set[tuple[str, int]]:
-            return {(str(t.device), t.untyped_storage().data_ptr()) for t in tensors}
-
-        private = pointers(workspace.tensors()) | pointers(
-            workspace.tensors(readout=True)
+        self._check_storage_disjoint(
+            (*workspace.tensors(), *workspace.tensors(readout=True)),
+            workspace=workspace,
         )
-        for scope in self._weights._scopes:
-            for allocation in scope._live.values():
-                durable = pointers(iter(allocation.partial))
-                if allocation.cache is not None:
-                    durable |= pointers(_state_tensors(allocation.cache))
-                if allocation.logits is not None:
-                    durable |= pointers(iter((allocation.logits,)))
-                if private & durable:
-                    raise StateOwnershipError(
-                        "Token graph workspace aliases a durable snapshot"
-                    )
-            other = scope._graph
-            if scope is not self and other is not None:
-                if private & (
-                    pointers(other.tensors()) | pointers(other.tensors(readout=True))
-                ):
-                    raise StateOwnershipError(
-                        "Token graph workspaces alias across scopes"
-                    )
 
     @contextmanager
     def _lease(self, allocation: _Allocation, token: int) -> Iterator[_TokenGraph]:

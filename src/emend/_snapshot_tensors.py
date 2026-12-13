@@ -431,6 +431,7 @@ class CopyOwner:
         cache._seen_tokens = cursor
 
     def stage(self, source: SourceView | ReadyCopy) -> PendingCopy:
+        operation = self._runtime_operation
         if (
             self._closing
             or self._closed
@@ -481,6 +482,17 @@ class CopyOwner:
                     not any(_overlap(interval, previous) for previous in occupied),
                     "Allocation overlaps source or destination storage",
                 )
+                if self._runtime_operation is not operation:
+                    raise CopyOwnershipError("Bound copy runtime registration differs")
+                if operation is not None:
+                    from .backend import StateBackend
+
+                    scope = operation.scope
+                    if type(scope) is not StateBackend:
+                        raise CopyOwnershipError(
+                            "Bound copy requires its registered runtime scope"
+                        )
+                    scope._check_snapshot_destination(operation, self, slot.tensor)
                 occupied.append(interval)
                 record.safe = False
                 slot.attempted = size
@@ -605,7 +617,9 @@ class CopyOwner:
             for slot, tensor in zip(record.slots, fields, strict=True)
         ):
             raise CopyOwnershipError("Ready slots differ from the validated payload")
-        handoff = _SnapshotHandoff(self, payload)
+        handoff = _SnapshotHandoff(
+            self, payload, runtime_operation=self._runtime_operation
+        )
         allocation.handoff = handoff
         self._moving = True
         try:
