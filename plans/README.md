@@ -332,12 +332,14 @@ Implementation remains pending. Declared-root coverage and publication do not
 certify final descriptor close, historical exclusivity, universal failure
 retention, future assay fit or any scientific gate.
 
-[Plan 024](024-borrowed-study-progress.md) specifies a private record for
-each borrowed study. It retains completed treatments, partial answers,
-known costs and ordered failures if scoring stops before a report exists.
-The parent remains the sole owner of shared weights. The design preserves
-the existing scoring and artifact formats. Study implementation and the
-separate Plan 023 parent correction remain pending.
+[Plan 024](024-borrowed-study-progress.md) lets a borrowed study retain its
+completed treatments, partial answers, known costs and ordered failures if
+scoring stops before a report exists. The private record counts treatment
+entries separately, so an interrupted entry cannot be mistaken for a skip.
+The parent still owns shared weights. Scoring and artifact formats are
+unchanged. Strict typing, Ruff, formatting and all 156 guarded study cases
+passed, including 23 new controls. The Plan 023 parent still needs to use
+this evidence. The record is in memory only.
 
 ## Findings considered and rejected
 

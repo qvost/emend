@@ -471,6 +471,40 @@ class _TreatmentResult:
 
 
 @dataclass(frozen=True, slots=True)
+class _BorrowedStudySnapshot:
+    treatments: tuple[_TreatmentResult, ...]
+    primary_error: _Error | None
+    cleanup_errors: tuple[_Error, ...]
+    errors: tuple[_Error, ...]
+    evaluated: bool = False
+    evaluation_overhead: RuntimeCost | None = None
+
+
+class _BorrowedStudyProgress:
+    """One borrowed call's evidence if it exits without a report."""
+
+    __slots__ = ("claimed", "entered", "snapshot")
+
+    def __init__(self) -> None:
+        self.claimed = False
+        self.entered = 0
+        self.snapshot: _BorrowedStudySnapshot | None = None
+
+    def record_timing(
+        self, errors: tuple[_Error, ...], cost: RuntimeCost | None = None
+    ) -> None:
+        snapshot = self.snapshot
+        assert snapshot is not None
+        self.snapshot = replace(
+            snapshot,
+            primary_error=snapshot.primary_error or (errors[0] if errors else None),
+            cleanup_errors=snapshot.cleanup_errors + errors,
+            errors=snapshot.errors + errors,
+            evaluation_overhead=cost,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class _QuestionCounts:
     scheduled: int
     attempted: int
@@ -1834,12 +1868,23 @@ def _run_study_with_weights(
     weights: _Weights,
     attestation: bytes,
     check_boundary: Callable[[], None] | None = None,
+    progress: _BorrowedStudyProgress | None = None,
 ) -> StudyReport:
     """Run fresh treatment scopes under an assay's attested shared weights.
 
     The assay retains the full attestation once and owns shared load and close.
     Child execution artifacts reference its SHA-256 instead of copying it.
     """
+    if progress is not None:
+        if (
+            type(progress) is not _BorrowedStudyProgress
+            or progress.claimed is not False
+            or type(progress.entered) is not int
+            or progress.entered != 0
+            or progress.snapshot is not None
+        ):
+            raise StudyAdmissionError("borrowed study requires fresh progress")
+        progress.claimed = True
     try:
         parent = json.loads(attestation)
         provenance = parent["backend_provenance"]
@@ -1871,6 +1916,7 @@ def _run_study_with_weights(
         borrowed=weights,
         attestation=attestation,
         check_boundary=check_boundary,
+        progress=progress,
     )
 
 
@@ -1883,7 +1929,10 @@ def _execute_study(
     borrowed: _Weights | None = None,
     attestation: bytes | None = None,
     check_boundary: Callable[[], None] | None = None,
+    progress: _BorrowedStudyProgress | None = None,
 ) -> StudyReport:
+    if progress is not None and borrowed is None:
+        raise StudyAdmissionError("study progress requires borrowed weights")
     output, manifest = _admit(source, workload, plan, methods)
     try:
         if ".." in plan.output.parts:
@@ -1910,6 +1959,7 @@ def _execute_study(
             borrowed=borrowed,
             attestation=attestation,
             check_boundary=check_boundary,
+            progress=progress,
         )
     except BaseException as error:
         original = error.original if isinstance(error, StudyArtifactError) else error
@@ -1958,6 +2008,7 @@ def _execute_reserved_study(
     borrowed: _Weights | None,
     attestation: bytes | None,
     check_boundary: Callable[[], None] | None,
+    progress: _BorrowedStudyProgress | None = None,
 ) -> StudyReport:
     startup = _Recorder(plan)
     weights = borrowed
@@ -2000,6 +2051,10 @@ def _execute_reserved_study(
         failures = _errors(error, "startup.unexpected")
         primary, cleanup = failures[0], failures[1:]
         blocked = "blocked by shared-weight startup failure"
+    if progress is not None:
+        occurrences: list[_Error] = []
+        if primary is not None:
+            occurrences.extend((primary, *cleanup))
     attempted_total = 0
     try:
         for i, method in enumerate(methods):
@@ -2009,6 +2064,8 @@ def _execute_reserved_study(
                 continue
             assert weights is not None
             assert execution_attestation is not None
+            if progress is not None:
+                progress.entered += 1
             result, unsafe = _run_treatment(
                 identity,
                 method,
@@ -2021,6 +2078,11 @@ def _execute_reserved_study(
                 attestation=execution_attestation,
             )
             results.append(result)
+            if progress is not None:
+                # After a complete workload, the primary is already in cleanup.
+                if not result.workload_complete and result.primary_error is not None:
+                    occurrences.append(result.primary_error)
+                occurrences.extend(result.cleanup_errors)
             if result.teardown_cost.memory is not None:
                 attempted_total += result.teardown_cost.memory.attempted_input_tokens
             if primary is None and result.primary_error:
@@ -2029,6 +2091,8 @@ def _execute_reserved_study(
                 blocked = f"blocked by unsafe failure in {identity}"
     except BaseException as error:
         errors = _errors(error, "study.unexpected")
+        if progress is not None:
+            occurrences.extend(errors)
         primary = primary or errors[0]
         cleanup += errors
         for i in range(len(results), len(methods)):
@@ -2049,11 +2113,25 @@ def _execute_reserved_study(
                     primary = failed.error
                 cleanup += (failed.error, *failed.cleanup_errors)
             shared_close = tuple(recorder.attempts)
+    raw = tuple(results)
+    if progress is not None:
+        progress.snapshot = _BorrowedStudySnapshot(
+            raw, primary, cleanup, tuple(occurrences)
+        )
     mark, timing_errors = _safe_begin(None, "evaluation")
-    treatments, questions = _evaluate(tuple(results), plan)
+    if progress is not None:
+        progress.record_timing(timing_errors)
+    treatments, questions = _evaluate(raw, plan)
+    if progress is not None:
+        assert progress.snapshot is not None
+        progress.snapshot = replace(
+            progress.snapshot, treatments=treatments, evaluated=True
+        )
     evaluation, failures = _safe_finish(
         mark, "evaluation-after-all-treatment-scopes", None
     )
+    if progress is not None:
+        progress.record_timing(failures, evaluation)
     timing_errors += failures
     if timing_errors:
         primary = primary or timing_errors[0]

@@ -2434,3 +2434,893 @@ def test_legacy_record_fields_policies_and_manifest_stay_cpu_free(
     assert (
         "cpu-causal" not in manifest.decode() and "mechanism" not in manifest.decode()
     )
+
+
+class _BorrowedRun:
+    def __init__(self, tmp_path: Path, source: SealedSource) -> None:
+        self.source = source
+        self.workload = Workload(
+            (
+                Ask(source.base, Query("first", (3,), 2)),
+                Ask(source.base, Query("second", (4,), 2)),
+            )
+        )
+        self.plan = plan_for(tmp_path, source, self.workload)
+        self.weights = Weights(source)
+        self.attestation = s._attest(self.weights, self.plan.execution)
+        self.progress = s._BorrowedStudyProgress()
+
+    def run(
+        self, *, methods: int = 1, check_boundary: Callable[[], None] | None = None
+    ) -> s.StudyReport:
+        return s._run_study_with_weights(
+            source=self.source,
+            workload=self.workload,
+            plan=self.plan,
+            methods=(FullReplay(),) * methods,
+            weights=self.weights,
+            attestation=self.attestation,
+            check_boundary=check_boundary,
+            progress=self.progress,
+        )
+
+    def snapshot(self) -> s._BorrowedStudySnapshot:
+        assert self.progress.claimed and self.progress.snapshot is not None
+        return self.progress.snapshot
+
+
+def _assert_scopes_closed(weights: Weights) -> None:
+    for scope in weights.scopes:
+        assert scope.closed and scope.calls["close"] == 1
+        assert all(state.released for state in scope.states)
+
+
+@pytest.fixture
+def borrowed_run(
+    tmp_path: Path, source: SealedSource, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[_BorrowedRun]:
+    child = _BorrowedRun(tmp_path, source)
+    loads: list[s.StudyPlan] = []
+
+    def load(plan: s.StudyPlan) -> Weights:
+        loads.append(plan)
+        return child.weights
+
+    monkeypatch.setattr(s, "_load_weights", load)
+    yield child
+    assert not loads and not child.weights.closed
+    _assert_scopes_closed(child.weights)
+    child.weights.close()
+
+
+def _assert_terminal_only(plan: s.StudyPlan, reason: str) -> None:
+    terminal = plan.output / ".emend-terminal.json"
+    assert tuple(plan.output.iterdir()) == (terminal,)
+    data = terminal.read_bytes()
+    assert len(data) == 1024
+    frame = json.loads(data)
+    assert frame["reason"] == reason
+    assert frame["evidence_complete"] is False
+    assert frame["current_inventory_complete"] is False
+    assert frame["failure_cap_proven"] is False
+
+
+def _interrupt_scoring(
+    child: _BorrowedRun,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    at: int = 1,
+    methods: int = 1,
+    fail_start: bool = False,
+) -> s._BorrowedStudySnapshot:
+    interrupt = KeyboardInterrupt()
+    begin, evaluate, score, finish = (
+        s._safe_begin,
+        s._evaluate,
+        s._score,
+        s._safe_finish,
+    )
+    before: list[s._BorrowedStudySnapshot] = []
+    raw: list[tuple[s._TreatmentResult, ...]] = []
+    at_entry: list[s._BorrowedStudySnapshot] = []
+    compared: list[s._Answer] = []
+    finishes: list[str] = []
+    closed: list[ArtifactStore] = []
+    close = ArtifactStore.close
+
+    def broken_start() -> s._Mark:
+        raise ExceptionGroup("timer", [Fault("start"), Fault("start-tail")])
+
+    def start(
+        backend: s._StateBackend | None, stage: str
+    ) -> tuple[s._Mark | None, tuple[s._Error, ...]]:
+        if stage == "evaluation":
+            before.append(child.snapshot())
+            if fail_start:
+                with monkeypatch.context() as patch:
+                    patch.setattr(s, "_begin", broken_start)
+                    return begin(backend, stage)
+        return begin(backend, stage)
+
+    def observe(
+        treatments: tuple[s._TreatmentResult, ...], plan: s.StudyPlan
+    ) -> tuple[tuple[s._TreatmentResult, ...], s._QuestionCounts]:
+        _assert_scopes_closed(child.weights)
+        raw.append(treatments)
+        at_entry.append(child.snapshot())
+        assert at_entry[0].treatments is treatments
+        return evaluate(treatments, plan)
+
+    def compare(answer: s._Answer, reference: s.ReferenceAnswer, eos: int) -> bool:
+        compared.append(answer)
+        if len(compared) == at:
+            raise interrupt
+        return score(answer, reference, eos)
+
+    def stop(
+        mark: s._Mark | None,
+        window: str,
+        backend: s._StateBackend | None,
+        *,
+        partial: bool = False,
+    ) -> tuple[s.RuntimeCost, tuple[s._Error, ...]]:
+        if window.startswith("evaluation"):
+            finishes.append(window)
+        return finish(mark, window, backend, partial=partial)
+
+    def close_store(store: ArtifactStore) -> None:
+        closed.append(store)
+        close(store)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(s, "_safe_begin", start)
+        patch.setattr(s, "_evaluate", observe)
+        patch.setattr(s, "_score", compare)
+        patch.setattr(s, "_safe_finish", stop)
+        patch.setattr(ArtifactStore, "close", close_store)
+        with pytest.raises(KeyboardInterrupt) as caught:
+            child.run(methods=methods)
+    assert caught.value is interrupt and not hasattr(interrupt, "report")
+    assert len(before) == len(raw) == len(closed) == 1 and not finishes
+    assert (
+        closed[0]._closed and closed[0]._terminal_used and closed[0]._stage_counter == 0
+    )
+    _assert_terminal_only(child.plan, "interrupted")
+    snapshot = child.snapshot()
+    assert snapshot is at_entry[0] and snapshot is not before[0]
+    assert before[0].treatments is raw[0] is snapshot.treatments
+    assert not snapshot.evaluated and snapshot.evaluation_overhead is None
+    assert len(compared) == at
+    assert tuple(compared) == tuple(e.answer for e in raw[0][0].events[:at])
+    assert all(answer.output_status == "complete" for answer in compared)
+    (scope,) = child.weights.scopes
+    assert scope.calls["answer"] == sum(e.answer is not None for e in raw[0][0].events)
+    if fail_start:
+        assert [(e.kind, e.stage) for e in snapshot.cleanup_errors] == [
+            ("start", "evaluation.accounting"),
+            ("start-tail", "evaluation.accounting"),
+        ]
+        assert snapshot.errors == before[0].errors + snapshot.cleanup_errors
+        assert snapshot.primary_error is (
+            before[0].primary_error or snapshot.cleanup_errors[0]
+        )
+    else:
+        assert snapshot == before[0]
+    return snapshot
+
+
+@pytest.mark.parametrize("at", [1, 2])
+def test_borrowed_progress_interrupted_comparison(
+    borrowed_run: _BorrowedRun, monkeypatch: pytest.MonkeyPatch, at: int
+) -> None:
+    snapshot = _interrupt_scoring(borrowed_run, monkeypatch, at=at)
+    assert borrowed_run.progress.entered == 1
+    assert (
+        snapshot.primary_error is None
+        and snapshot.cleanup_errors == snapshot.errors == ()
+    )
+    (row,) = snapshot.treatments
+    assert row.status == "complete" and row.teardown_complete
+    assert row.final_revision == borrowed_run.source.base.id
+    for event, query, tokens in zip(
+        row.events, ("first", "second"), ((6, 2), (7, 2)), strict=True
+    ):
+        assert (
+            event.outcome == "answered" and event.accepted_after == row.final_revision
+        )
+        assert event.attempts[-1].stage == "ask.release-scratch"
+        answer = event.answer
+        assert (
+            answer is not None and answer.query_id == query and answer.tokens == tokens
+        )
+        assert answer.output_status == "complete" and answer.stop_reason == "eos"
+        assert answer.score is None and answer.unscorable_reason == "evaluation pending"
+    memory = row.teardown_cost.memory
+    assert memory is not None and memory.token_counts_exact and memory.live_states == 0
+    assert (
+        memory.attempted_input_tokens,
+        memory.input_tokens,
+        memory.emitted_tokens,
+    ) == (10, 10, 4)
+
+
+@pytest.mark.parametrize("fail_start", [False, True])
+def test_borrowed_progress_partial_answer_and_skipped_ask(
+    borrowed_run: _BorrowedRun, monkeypatch: pytest.MonkeyPatch, fail_start: bool
+) -> None:
+    borrowed_run.workload = Workload(
+        (*borrowed_run.workload.events, borrowed_run.workload.events[0])
+    )
+    borrowed_run.weights.configurations = ({"answer:2": PartialAnswer()},)
+    snapshot = _interrupt_scoring(borrowed_run, monkeypatch, fail_start=fail_start)
+    (row,) = snapshot.treatments
+    first, second, skipped = row.events
+    assert (
+        first.answer is not None
+        and first.answer.tokens == (6, 2)
+        and first.answer.score is None
+    )
+    assert second.outcome == "failed" and second.answer is not None
+    assert second.answer.tokens == (91,) and second.answer.score is None
+    assert (
+        second.answer.output_status == "partial"
+        and second.answer.stop_reason == "decode-failed"
+    )
+    assert (
+        skipped.outcome == "skipped" and not skipped.attempts and skipped.answer is None
+    )
+    assert row.status == "failed" and row.teardown_complete
+    assert (
+        second.error is not None
+        and second.error is row.primary_error is snapshot.primary_error
+    )
+    assert snapshot.errors == (second.error, *snapshot.cleanup_errors)
+    assert len(snapshot.cleanup_errors) == (2 if fail_start else 0)
+    memory = row.teardown_cost.memory
+    assert memory is not None and not memory.token_counts_exact
+    assert (
+        memory.attempted_input_tokens,
+        memory.input_tokens,
+        memory.emitted_tokens,
+    ) == (10, 9, 3)
+    assert row.workload_cost.token_coverage == "partial"
+
+
+def test_borrowed_progress_lost_ledger_after_complete_answer(
+    borrowed_run: _BorrowedRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    borrowed_run.weights.configurations = ({"answer-ledger": Fault()},)
+    snapshot = _interrupt_scoring(borrowed_run, monkeypatch, methods=2)
+    row, skipped = snapshot.treatments
+    assert (
+        row.status == "failed"
+        and skipped.status == "skipped"
+        and borrowed_run.progress.entered == 1
+    )
+    first, second = row.events
+    assert first.outcome == "failed" and second.outcome == "skipped"
+    assert first.answer is not None and first.answer.tokens == (6, 2)
+    assert first.answer.output_status == "complete" and first.answer.score is None
+    assert first.error is not None and first.error.stage == "ask.answer.accounting"
+    assert snapshot.errors == (first.error, *row.cleanup_errors)
+    for cost in (row.workload_cost, row.teardown_cost, row.workload_plus_teardown):
+        assert cost.memory is None
+        assert (
+            cost.attempted_input_tokens
+            is cost.input_tokens
+            is cost.emitted_tokens
+            is None
+        )
+    ledgers = [a.cost.memory for a in first.attempts if a.cost.memory is not None]
+    assert max(m.input_tokens for m in ledgers) == 6
+    assert len(borrowed_run.weights.scopes) == 1
+
+
+@pytest.mark.parametrize("earlier_answer_failure", [False, True])
+def test_borrowed_progress_method_close_occurrences(
+    borrowed_run: _BorrowedRun,
+    monkeypatch: pytest.MonkeyPatch,
+    earlier_answer_failure: bool,
+) -> None:
+    repeated = Fault("close")
+    faults: BaseException = repeated
+    if earlier_answer_failure:
+        borrowed_run.weights.configurations = ({"answer:2": PartialAnswer("answer")},)
+        faults = ExceptionGroup(
+            "teardown", [repeated, ExceptionGroup("inner", [Fault("other"), repeated])]
+        )
+    closes: list[_BoundReplay] = []
+
+    def close(method: _BoundReplay) -> None:
+        closes.append(method)
+        raise faults
+
+    monkeypatch.setattr(_BoundReplay, "close", close)
+    snapshot = _interrupt_scoring(borrowed_run, monkeypatch, methods=2)
+    row, skipped = snapshot.treatments
+    assert (
+        len(closes) == borrowed_run.progress.entered == 1
+        and skipped.status == "skipped"
+    )
+    assert row.status == "failed" and not row.teardown_complete
+    assert row.primary_error is not None and row.primary_error is snapshot.primary_error
+    assert snapshot.cleanup_errors == ()
+    method = row.teardown_attempts[0]
+    assert method.stage == "teardown.method" and method.outcome == "failed"
+    assert row.cleanup_errors == (method.error, *method.cleanup_errors)
+    if earlier_answer_failure:
+        assert not row.workload_complete and row.events[1].error is row.primary_error
+        assert snapshot.errors == (row.primary_error, *row.cleanup_errors)
+        assert [(e.kind, e.stage) for e in snapshot.errors] == [
+            ("answer", "ask.answer"),
+            ("close", "teardown.method"),
+            ("other", "teardown.method"),
+            ("close", "teardown.method"),
+        ]
+    else:
+        assert row.workload_complete and row.primary_error is method.error
+        assert snapshot.errors == row.cleanup_errors == (row.primary_error,)
+    assert all("SECRET_VALUE" not in e.message for e in snapshot.errors)
+
+
+def test_borrowed_progress_start_errors_before_interrupt(
+    borrowed_run: _BorrowedRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snapshot = _interrupt_scoring(borrowed_run, monkeypatch, fail_start=True)
+    assert snapshot.errors == snapshot.cleanup_errors
+    assert snapshot.primary_error is snapshot.errors[0]
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_borrowed_progress_finish_errors_before_manifest_failure(
+    borrowed_run: _BorrowedRun, monkeypatch: pytest.MonkeyPatch, failures: int
+) -> None:
+    evaluate, score, finish, safe_finish, encode = (
+        s._evaluate,
+        s._score,
+        s._finish,
+        s._safe_finish,
+        s._encode,
+    )
+    evaluated: list[tuple[s._TreatmentResult, ...]] = []
+    comparisons: list[str] = []
+    attempts: list[bool] = []
+    costs: list[s.RuntimeCost] = []
+    encodings: list[s._BorrowedStudySnapshot] = []
+    failure = Fault("resolved-manifest")
+    window_name = "evaluation-after-all-treatment-scopes"
+
+    def observe(
+        treatments: tuple[s._TreatmentResult, ...], plan: s.StudyPlan
+    ) -> tuple[tuple[s._TreatmentResult, ...], s._QuestionCounts]:
+        updated, questions = evaluate(treatments, plan)
+        evaluated.append(updated)
+        return updated, questions
+
+    def compare(answer: s._Answer, reference: s.ReferenceAnswer, eos: int) -> bool:
+        comparisons.append(answer.query_id)
+        return score(answer, reference, eos)
+
+    def broken_finish(
+        mark: s._Mark,
+        window: str,
+        backend: s._StateBackend | None = None,
+        *,
+        partial: bool = False,
+    ) -> s.RuntimeCost:
+        if window == window_name:
+            attempts.append(partial)
+            if len(attempts) <= failures:
+                raise Fault(f"finish-{len(attempts)}")
+        return finish(mark, window, backend, partial=partial)
+
+    def stop(
+        mark: s._Mark | None,
+        window: str,
+        backend: s._StateBackend | None,
+        *,
+        partial: bool = False,
+    ) -> tuple[s.RuntimeCost, tuple[s._Error, ...]]:
+        if window == window_name:
+            snapshot = borrowed_run.snapshot()
+            assert snapshot.evaluated and snapshot.treatments is evaluated[0]
+            assert snapshot.evaluation_overhead is None and not snapshot.errors
+        cost, errors = safe_finish(mark, window, backend, partial=partial)
+        if window == window_name:
+            costs.append(cost)
+        return cost, errors
+
+    def break_manifest(value: object) -> bytes:
+        if isinstance(value, dict) and "resolved_plan" in value:
+            encodings.append(borrowed_run.snapshot())
+            raise failure
+        return encode(value)
+
+    monkeypatch.setattr(s, "_evaluate", observe)
+    monkeypatch.setattr(s, "_score", compare)
+    monkeypatch.setattr(s, "_finish", broken_finish)
+    monkeypatch.setattr(s, "_safe_finish", stop)
+    monkeypatch.setattr(s, "_encode", break_manifest)
+    with pytest.raises(Fault) as caught:
+        borrowed_run.run()
+    assert caught.value is failure and not hasattr(failure, "report")
+    assert len(evaluated) == len(encodings) == len(costs) == 1
+    assert comparisons == ["first", "second"] and attempts == [False, True]
+    assert borrowed_run.weights.scopes[0].calls["answer"] == 2
+    snapshot = borrowed_run.snapshot()
+    assert snapshot is encodings[0] and snapshot.treatments is evaluated[0]
+    assert snapshot.evaluated and snapshot.evaluation_overhead is costs[0]
+    assert costs[0].coverage == ("partial" if failures == 1 else "unmeasured")
+    assert (costs[0].wall_ns is None) is (failures == 2)
+    assert (
+        snapshot.primary_error is snapshot.errors[0]
+        and snapshot.cleanup_errors == snapshot.errors
+    )
+    assert [(e.kind, e.stage) for e in snapshot.errors] == [
+        (f"finish-{i + 1}", window_name + ".accounting") for i in range(failures)
+    ]
+    assert tuple(e.answer.score for e in evaluated[0][0].events if e.answer) == (
+        False,
+        False,
+    )
+    _assert_terminal_only(borrowed_run.plan, "publication_failed")
+
+
+def test_borrowed_progress_grouped_interrupt_terminal_and_close(
+    borrowed_run: _BorrowedRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from emend._artifact_store import TerminalReason
+
+    repeated = KeyboardInterrupt()
+    middle = Fault("middle")
+    nested = BaseExceptionGroup("nested", [middle, repeated])
+    interrupt = BaseExceptionGroup("evaluation", [repeated, nested])
+    terminal_error, close_error = Fault("terminal"), Fault("close")
+    calls: list[str] = []
+    stores: list[ArtifactStore] = []
+    close = ArtifactStore.close
+
+    def compare(answer: s._Answer, reference: s.ReferenceAnswer, eos: int) -> bool:
+        calls.append(answer.query_id)
+        raise interrupt
+
+    def fail_terminal(store: ArtifactStore, reason: TerminalReason) -> None:
+        calls.append(reason.value)
+        stores.append(store)
+        raise terminal_error
+
+    def fail_close(store: ArtifactStore) -> None:
+        calls.append("close")
+        stores.append(store)
+        close(store)
+        raise close_error
+
+    monkeypatch.setattr(s, "_score", compare)
+    monkeypatch.setattr(ArtifactStore, "terminal", fail_terminal)
+    monkeypatch.setattr(ArtifactStore, "close", fail_close)
+    with pytest.raises(BaseExceptionGroup) as caught:
+        borrowed_run.run()
+    original, terminal, closing = caught.value.exceptions
+    assert (
+        original is interrupt and terminal is terminal_error and closing is close_error
+    )
+    assert interrupt.exceptions == (repeated, nested) and nested.exceptions == (
+        middle,
+        repeated,
+    )
+    assert calls == ["first", "interrupted", "close"]
+    assert (
+        stores[0] is stores[1] and stores[0]._closed and stores[0]._stage_counter == 0
+    )
+    assert not hasattr(caught.value, "report")
+    snapshot = borrowed_run.snapshot()
+    assert (
+        snapshot.errors == ()
+        and not snapshot.evaluated
+        and snapshot.evaluation_overhead is None
+    )
+    assert tuple(
+        e.answer.tokens for e in snapshot.treatments[0].events if e.answer
+    ) == ((6, 2), (7, 2))
+    path = borrowed_run.plan.output / ".emend-terminal.json"
+    assert tuple(path.parent.iterdir()) == (path,) and path.read_bytes() == b" " * 1024
+
+
+def test_borrowed_progress_startup_failure_precedes_entry(
+    borrowed_run: _BorrowedRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    encode = s._encode
+    repeated = Fault("startup")
+    calls: list[object] = []
+
+    def fail_reference(value: object) -> bytes:
+        if isinstance(value, dict) and "parent_execution_evidence_sha256" in value:
+            calls.append(value)
+            raise ExceptionGroup("startup", [repeated, Fault("tail"), repeated])
+        return encode(value)
+
+    monkeypatch.setattr(s, "_encode", fail_reference)
+    report = borrowed_run.run(methods=2)
+    snapshot = borrowed_run.snapshot()
+    assert (
+        len(calls) == 1
+        and not borrowed_run.weights.scopes
+        and borrowed_run.progress.entered == 0
+    )
+    assert snapshot.treatments is report.treatments and report.skipped_treatments == 2
+    assert (
+        snapshot.primary_error is report.primary_error
+        and snapshot.cleanup_errors == report.cleanup_errors
+    )
+    assert snapshot.errors == (report.primary_error, *report.cleanup_errors)
+    assert [(e.kind, e.stage) for e in snapshot.errors] == [
+        ("startup", "startup.unexpected"),
+        ("tail", "startup.unexpected"),
+        ("startup", "startup.unexpected"),
+    ]
+    assert report.status == "failed" and report.artifacts.is_file()
+
+
+@pytest.mark.parametrize("prefix", [0, 1])
+def test_borrowed_progress_entered_without_result(
+    borrowed_run: _BorrowedRun, monkeypatch: pytest.MonkeyPatch, prefix: int
+) -> None:
+    run_treatment = s._run_treatment
+    entries: list[int] = []
+    borrowed_run.weights.configurations = ({"answer:2": PartialAnswer("earlier")},)
+
+    def fail_entry(
+        identity: str,
+        method: FullReplay,
+        source: SealedSource,
+        workload: Workload,
+        plan: s.StudyPlan,
+        weights: s._Weights,
+        token_offset: int,
+        check_boundary: Callable[[], None] | None,
+        *,
+        attestation: bytes,
+    ) -> tuple[s._TreatmentResult, bool]:
+        entries.append(borrowed_run.progress.entered)
+        if len(entries) > prefix:
+            raise BaseExceptionGroup("unexpected", [KeyboardInterrupt(), Fault("tail")])
+        return run_treatment(
+            identity,
+            method,
+            source,
+            workload,
+            plan,
+            weights,
+            token_offset,
+            check_boundary,
+            attestation=attestation,
+        )
+
+    monkeypatch.setattr(s, "_run_treatment", fail_entry)
+    report = borrowed_run.run(methods=3)
+    snapshot = borrowed_run.snapshot()
+    assert snapshot.treatments is report.treatments and report.status == "failed"
+    real = tuple(row for row in snapshot.treatments if row.status != "skipped")
+    assert len(real) == len(borrowed_run.weights.scopes) == prefix
+    assert borrowed_run.progress.entered == len(real) + 1 and entries == list(
+        range(1, prefix + 2)
+    )
+    assert report.skipped_treatments == 3 - prefix
+    assert all(row.teardown_cost.memory is None for row in snapshot.treatments[prefix:])
+    assert [(e.kind, e.stage) for e in snapshot.cleanup_errors] == [
+        ("interrupted", "study.unexpected"),
+        ("tail", "study.unexpected"),
+    ]
+    if real:
+        assert real[0].events[0].answer is not None and real[0].events[
+            0
+        ].answer.tokens == (6, 2)
+        assert (
+            real[0].primary_error is not None
+            and real[0].primary_error.kind == "earlier"
+        )
+        assert snapshot.errors == (real[0].primary_error, *snapshot.cleanup_errors)
+    else:
+        assert snapshot.errors == snapshot.cleanup_errors
+    assert snapshot.primary_error is report.primary_error is snapshot.errors[0]
+    assert report.artifacts.is_file()
+
+
+def test_borrowed_progress_rejects_unborrowed_or_invalid_record_before_admission(
+    borrowed_run: _BorrowedRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Other(s._BorrowedStudyProgress):
+        pass
+
+    def unexpected(*args: object) -> None:
+        pytest.fail("invalid progress reached admission")
+
+    monkeypatch.setattr(s, "_admit", unexpected)
+    progress = borrowed_run.progress
+    assert (
+        progress.claimed is False
+        and progress.entered == 0
+        and progress.snapshot is None
+    )
+    with pytest.raises(s.StudyAdmissionError):
+        s._execute_study(
+            source=borrowed_run.source,
+            workload=borrowed_run.workload,
+            plan=borrowed_run.plan,
+            methods=(FullReplay(),),
+            progress=progress,
+        )
+    assert not progress.claimed
+    progress.entered = 1
+    with pytest.raises(s.StudyAdmissionError):
+        borrowed_run.run()
+    assert progress.entered == 1 and not progress.claimed
+    borrowed_run.progress = Other()
+    with pytest.raises(s.StudyAdmissionError):
+        borrowed_run.run()
+    assert (
+        not borrowed_run.progress.claimed
+        and not borrowed_run.weights.scopes
+        and not borrowed_run.plan.output.exists()
+    )
+
+
+@pytest.mark.parametrize("fault", ["attestation", "budget"])
+def test_borrowed_progress_admission_consumes_claim(
+    borrowed_run: _BorrowedRun, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    with monkeypatch.context() as patch:
+        if fault == "attestation":
+            patch.setattr(borrowed_run, "attestation", b"{")
+        else:
+            limits = replace(borrowed_run.plan.resources, max_total_consumed_tokens=1)
+            patch.setattr(
+                borrowed_run, "plan", replace(borrowed_run.plan, resources=limits)
+            )
+        with pytest.raises(s.StudyAdmissionError, match=fault):
+            borrowed_run.run()
+    rejected = borrowed_run.progress
+    assert rejected.claimed and rejected.entered == 0 and rejected.snapshot is None
+    with pytest.raises(s.StudyAdmissionError, match="fresh progress"):
+        borrowed_run.run()
+    assert not borrowed_run.plan.output.exists() and not borrowed_run.weights.scopes
+
+
+def test_borrowed_progress_single_claim_and_independent_attempts(
+    borrowed_run: _BorrowedRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = borrowed_run.plan
+    interrupted = _interrupt_scoring(borrowed_run, monkeypatch)
+    old = borrowed_run.progress
+    borrowed_run.plan = replace(plan, output=plan.output.with_name("another"))
+    with pytest.raises(s.StudyAdmissionError, match="fresh progress"):
+        borrowed_run.run()
+    assert (
+        not borrowed_run.plan.output.exists()
+        and old.snapshot is interrupted
+        and old.entered == 1
+    )
+    borrowed_run.progress = s._BorrowedStudyProgress()
+    borrowed_run.progress.snapshot = interrupted
+    with pytest.raises(s.StudyAdmissionError, match="fresh progress"):
+        borrowed_run.run()
+    assert (
+        not borrowed_run.plan.output.exists()
+        and borrowed_run.progress.snapshot is interrupted
+    )
+
+    borrowed_run.progress = s._BorrowedStudyProgress()
+    nested = replace(plan, output=plan.output.with_name("reentry"))
+    checked: list[int] = []
+
+    def reenter() -> None:
+        if checked:
+            return
+        checked.append(borrowed_run.progress.entered)
+        with monkeypatch.context() as patch:
+            patch.setattr(borrowed_run, "plan", nested)
+            with pytest.raises(s.StudyAdmissionError, match="fresh progress"):
+                borrowed_run.run()
+
+    report = borrowed_run.run(check_boundary=reenter)
+    current = borrowed_run.snapshot()
+    assert checked == [1] and report.status == "complete" and report.artifacts.is_file()
+    assert current.evaluated and current.treatments is report.treatments
+    assert old.snapshot is interrupted and not interrupted.evaluated
+    assert current.treatments is not interrupted.treatments
+    borrowed_run.plan = nested
+    with pytest.raises(s.StudyAdmissionError, match="fresh progress"):
+        borrowed_run.run()
+    assert borrowed_run.snapshot() is current and borrowed_run.progress.entered == 1
+    assert not nested.output.exists() and len(borrowed_run.weights.scopes) == 2
+
+
+@pytest.mark.parametrize("fault", ["none", "evaluator", "publication", "close"])
+def test_borrowed_progress_report_precedence(
+    borrowed_run: _BorrowedRun, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    score, publish, close = s._score, ArtifactStore.publish_raw, ArtifactStore.close
+    failure = Fault(fault)
+    calls: list[str] = []
+
+    def compare(answer: s._Answer, reference: s.ReferenceAnswer, eos: int) -> bool:
+        calls.append(answer.query_id)
+        if fault == "evaluator" and answer.query_id == "first":
+            raise ValueError("evaluator")
+        return score(answer, reference, eos)
+
+    def raw(
+        store: ArtifactStore, name: str, payload: bytes, *, stored_limit: int
+    ) -> object:
+        calls.append(name)
+        if name == "index.json" and fault == "publication":
+            raise failure
+        return publish(store, name, payload, stored_limit=stored_limit)
+
+    def close_store(store: ArtifactStore) -> None:
+        calls.append("close")
+        close(store)
+        if fault == "close":
+            raise failure
+
+    monkeypatch.setattr(s, "_score", compare)
+    monkeypatch.setattr(ArtifactStore, "publish_raw", raw)
+    monkeypatch.setattr(ArtifactStore, "close", close_store)
+    if fault in ("publication", "close"):
+        with pytest.raises(s.StudyArtifactError) as caught:
+            borrowed_run.run()
+        assert caught.value.original is failure
+        report = caught.value.report
+        assert report.status == "failed" and report.primary_error is not None
+        assert report.primary_error.kind == fault and report.cleanup_errors == (
+            report.primary_error,
+        )
+    else:
+        report = borrowed_run.run()
+        assert report.status == "complete" and report.primary_error is None
+    assert calls == [
+        "first",
+        "second",
+        "manifest.json",
+        "execution.json",
+        "index.json",
+        "close",
+    ]
+    assert len(borrowed_run.weights.scopes) == borrowed_run.progress.entered == 1
+    assert borrowed_run.weights.scopes[0].calls["answer"] == 2
+    snapshot = borrowed_run.snapshot()
+    assert snapshot.evaluated and snapshot.treatments is report.treatments
+    assert snapshot.evaluation_overhead is report.evaluation_overhead
+    assert (
+        snapshot.primary_error is None
+        and snapshot.errors == snapshot.cleanup_errors == ()
+    )
+    assert report.startup_attempts == report.shared_teardown_attempts == ()
+    assert report.artifacts == borrowed_run.plan.output / "index.json"
+    first, second = report.treatments[0].events
+    assert first.answer is not None and first.answer.tokens == (6, 2)
+    assert second.answer is not None and second.answer.score is False
+    if fault == "evaluator":
+        assert first.outcome == "answered" and first.answer.score is None
+        assert first.answer.unscorable_reason == "evaluator failed; aggregate invalid"
+        assert (
+            report.questions.unscorable == 1
+            and report.questions.aggregate_reason == "evaluator failed"
+        )
+        assert (
+            report.questions.observed_accuracy
+            is report.questions.completion_adjusted_utility
+            is None
+        )
+    else:
+        assert first.answer.score is False and report.questions.unscorable == 0
+    if fault == "publication":
+        assert not report.artifacts.exists()
+        assert (
+            json.loads(
+                (borrowed_run.plan.output / ".emend-terminal.json").read_bytes()
+            )["reason"]
+            == "publication_failed"
+        )
+        return
+    stored = read_study_artifacts(
+        report.artifacts, stored_limit=2_000_000, decoded_limit=STUDY_DECODED_LIMIT
+    )
+    assert stored.execution == s._encode(
+        {
+            "parent_execution_evidence_sha256": hashlib.sha256(
+                borrowed_run.attestation
+            ).hexdigest(),
+            "shared_weights_lifetime": "owned by parent assay",
+        }
+    )
+    assert set(json.loads(stored.manifest)) == {
+        "resolved_plan",
+        "execution_evidence_digest",
+    }
+    assert set(json.loads(stored.report)) == {
+        "manifest",
+        "artifacts",
+        "complete_treatments",
+        "failed_treatments",
+        "skipped_treatments",
+        "status",
+        "treatments",
+        "startup_attempts",
+        "shared_teardown_attempts",
+        "evaluation_overhead",
+        "publication_cost",
+        "questions",
+        "primary_error",
+        "cleanup_errors",
+        "shared_weight_bytes",
+        "stored_token_bytes",
+        "actual_evaluation_peak_bytes",
+        "evaluation_peak_reason",
+        "fidelity_reason",
+        "schema_version",
+    }
+    if fault == "close":
+        assert (
+            json.loads(stored.report)["status"] == "complete"
+            and report.status == "failed"
+        )
+    else:
+        assert stored.report == s._encode(report)
+
+
+def test_borrowed_progress_omitted_and_standalone_ownership(
+    tmp_path: Path, source: SealedSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workload = Workload((Ask(source.base, Query("first", (3,), 2)),))
+    plan = plan_for(tmp_path, source, workload)
+    borrowed_plan = replace(plan, output=plan.output.with_name("borrowed"))
+    standalone, shared = Weights(source), Weights(source)
+    loads: list[s.StudyPlan] = []
+    closes: list[Weights] = []
+    answers: list[s._Answer] = []
+    close = Weights.close
+    interrupt = KeyboardInterrupt()
+
+    def track_close(weights: Weights) -> None:
+        closes.append(weights)
+        close(weights)
+
+    def load(request: s.StudyPlan) -> Weights:
+        loads.append(request)
+        return standalone
+
+    def compare(answer: s._Answer, reference: s.ReferenceAnswer, eos: int) -> bool:
+        answers.append(answer)
+        raise interrupt
+
+    def no_progress() -> None:
+        pytest.fail("omitted progress allocated a record")
+
+    monkeypatch.setattr(Weights, "close", track_close)
+    monkeypatch.setattr(s, "_load_weights", load)
+    monkeypatch.setattr(s, "_score", compare)
+    monkeypatch.setattr(s, "_BorrowedStudyProgress", no_progress)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        s.run_study(
+            source=source, workload=workload, plan=plan, methods=(FullReplay(),)
+        )
+    assert caught.value is interrupt and standalone.closed
+    with pytest.raises(KeyboardInterrupt) as caught:
+        s._run_study_with_weights(
+            source=source,
+            workload=workload,
+            plan=borrowed_plan,
+            methods=(FullReplay(),),
+            weights=shared,
+            attestation=s._attest(shared, plan.execution),
+        )
+    assert caught.value is interrupt and not shared.closed
+    assert loads == [plan] and closes == [standalone]
+    assert [answer.tokens for answer in answers] == [(6, 2), (6, 2)]
+    for weights, attempted in ((standalone, plan), (shared, borrowed_plan)):
+        assert len(weights.scopes) == 1 and weights.scopes[0].calls["answer"] == 1
+        _assert_scopes_closed(weights)
+        _assert_terminal_only(attempted, "interrupted")
+    shared.close()
+    assert closes == [standalone, shared]
