@@ -278,6 +278,15 @@ its declared failure limit and remains read-only. Its failures, coordinator
 static corrections and optional CPU warnings remain recorded. CPU admission,
 graph execution policy and all scientific gates remain unchanged.
 
+[Plan 020](020-snapshot-completion-custody.md) specifies private CPU completion
+ordering and retained source custody on the accepted Plan 019 source. It
+registers producer and validation obligations before tensor work, binds the
+exact weights, model and device, and retains an outer import borrow through
+observation, final byte checks and transfer. Cleanup may retry safety and
+disposal while failures remain latched. Independent source-bound design review
+approved the complete four-file CPU plan. Implementation remains pending.
+Graph cleanup, CUDA completion and scientific gates remain separate.
+
 ## Findings considered and rejected
 
 - A public serving API, UI and backend registry remain outside the accepted first research scope.
