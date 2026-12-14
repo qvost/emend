@@ -3573,3 +3573,174 @@ def test_partial_tokens_written_under_property(
     status = "partial" if expected is not None else "unavailable"
     assert answer.output_status == status
     assert row.workload_cost.emitted_tokens == len(current)
+
+
+@pytest.mark.parametrize("fail_at", [5, 6], ids=["before-replay", "after-replay"])
+def test_replay_synchronization_stops_borrowed_study(
+    borrowed_run: _BorrowedRun, monkeypatch: pytest.MonkeyPatch, fail_at: int
+) -> None:
+    weights = borrowed_run.weights
+    failure = OSError()
+    synchronize = weights.synchronize
+    boundaries: list[int] = []
+    caught: list[tuple[BaseException, str]] = []
+    observations: list[tuple[str, int, int]] = []
+
+    def sync() -> None:
+        synchronize()
+        if weights.synchronizations == fail_at:
+            raise failure
+
+    def capture(recorder: s._Recorder, error: BaseException, stage: str) -> None:
+        caught.append((error, stage))
+
+    def observe(recorder: s._Recorder, stage: str) -> None:
+        if stage.startswith("setup.replay."):
+            scope = weights.scopes[0]
+            observations.append((stage, weights.synchronizations, scope.ledger_calls))
+
+    wall = iter(range(0, 10000, 10))
+    cpu = iter(range(0, 10000, 3))
+    monkeypatch.setattr(time, "perf_counter_ns", lambda: next(wall))
+    monkeypatch.setattr(time, "process_time_ns", lambda: next(cpu))
+    monkeypatch.setattr(weights, "synchronize", sync)
+    monkeypatch.setattr(s._Recorder, "_caught", capture)
+    monkeypatch.setattr(s._Recorder, "_observe", observe)
+    report = borrowed_run.run(
+        methods=2, check_boundary=lambda: boundaries.append(weights.synchronizations)
+    )
+    first, blocked = report.treatments
+    snapshot = borrowed_run.snapshot()
+    assert snapshot.evaluated and snapshot.treatments == report.treatments
+    assert borrowed_run.progress.entered == 1 and not weights.closed
+    assert not report.startup_attempts and not report.shared_teardown_attempts
+    assert report.status == first.status == "failed" and blocked.status == "skipped"
+    assert first.setup_status == "failed" and first.final_revision is None
+    assert first.teardown_complete and not first.workload_complete
+    assert not blocked.setup_attempts and not blocked.teardown_attempts
+    assert report.questions.skipped == report.questions.scheduled == 4
+    for event in first.events + blocked.events:
+        assert event.outcome == "skipped" and event.skip_reason and not event.attempts
+
+    _, _, replay = first.setup_attempts
+    assert replay.stage == replay.cost.window == "setup.replay"
+    assert replay.ordinal == 3 and replay.outcome == "failed"
+    error = replay.error
+    assert error is not None and error.stage == "setup.replay.synchronize"
+    assert (error.kind, error.error_type) == ("backend", "OSError")
+    assert caught == [(failure, error.stage)] and snapshot.errors == (error,)
+    assert snapshot.primary_error == report.primary_error == error
+    assert first.primary_error == error
+    assert not (replay.cleanup_errors or first.cleanup_errors or report.cleanup_errors)
+    assert report_bytes(report.artifacts) == s._encode(report)
+
+    (scope,) = weights.scopes
+    _assert_scopes_closed(weights)
+    assert boundaries == [0, 2, 2, 4, 4, 6]
+    assert not scope.calls["validate"] and not scope.calls["answer"]
+    cost = replay.cost
+    assert cost.coverage == first.workload_cost.coverage == "partial"
+    assert (cost.wall_ns, cost.cpu_ns, cost.gpu_ns) == (10, 3, None)
+    assert (first.workload_cost.wall_ns, first.workload_cost.cpu_ns) == (30, 9)
+    assert cost.memory is not None
+    if fail_at == 5:
+        assert observations == [("setup.replay.after", 6, 3)]
+        assert weights.synchronizations == 12 and not scope.states
+        assert scope.calls["replay"] == scope.calls["release"] == 0
+        assert cost.token_coverage == "unmeasured"
+        assert cost.attempted_input_tokens is cost.input_tokens is None
+        assert cost.emitted_tokens is None
+        assert cost.memory.live_states == 0
+    else:
+        assert observations == [
+            ("setup.replay.before", 5, 3),
+            ("setup.replay.after", 6, 4),
+        ]
+        assert weights.synchronizations == 14 and len(scope.states) == 1
+        assert scope.calls["replay"] == scope.calls["release"] == 1
+        assert cost.token_coverage == "complete"
+        assert cost.attempted_input_tokens == cost.input_tokens == 6
+        assert cost.emitted_tokens == 0 and cost.memory.live_states == 1
+    final = first.teardown_cost.memory
+    assert final is not None and final.token_counts_exact
+    consumed = 0 if fail_at == 5 else 6
+    assert final.attempted_input_tokens == final.input_tokens == consumed
+    assert first.workload_cost.input_tokens == consumed
+    assert final.live_states == final.live_state_bytes == final.emitted_tokens == 0
+    assert first.teardown_cost.coverage == "complete"
+
+
+@pytest.mark.parametrize("fault", ["boundary", "ledger"])
+def test_recoverable_before_replay_allows_next_treatment(
+    borrowed_run: _BorrowedRun, fault: str
+) -> None:
+    weights = borrowed_run.weights
+    boundaries: list[int] = []
+    if fault == "ledger":
+        # The scope finish and workload start precede the replay baseline.
+        weights.configurations = ({"ledger:3": OSError()},)
+
+    def boundary() -> None:
+        boundaries.append(weights.synchronizations)
+        if fault == "boundary" and len(boundaries) == 5:
+            raise OSError()
+
+    first, second = borrowed_run.run(methods=2, check_boundary=boundary).treatments
+    error = first.primary_error
+    assert error is not None and error.stage == "setup.replay.before"
+    assert (error.kind, error.error_type) == ("backend", "OSError")
+    assert borrowed_run.snapshot().errors == (error,)
+    assert first.teardown_complete and not first.cleanup_errors
+    assert first.setup_attempts[-1].error == error
+    assert boundaries[4:6] == [4, 5 if fault == "boundary" else 6]
+    assert second.status == "complete" and borrowed_run.progress.entered == 2
+    failed, completed = weights.scopes
+    assert not failed.calls["replay"] and completed.calls["replay"] == 1
+    assert completed.calls["answer"] == 2
+
+
+def test_failed_pre_release_sync_still_releases_before_standalone_close(
+    tmp_path: Path, source: SealedSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    weights = Weights(source)
+    synchronize, close = weights.synchronize, weights.close
+    releases: list[int] = []
+    release = Scope.release
+    closes: list[int] = []
+
+    def sync() -> None:
+        synchronize()
+        # Three startup calls, eight setup calls, then two around method close.
+        if weights.synchronizations == 14:
+            raise OSError()
+
+    def release_state(scope: Scope, state: s._State) -> None:
+        releases.append(weights.synchronizations)
+        release(scope, state)
+
+    def close_weights() -> None:
+        closes.append(weights.synchronizations)
+        close()
+
+    monkeypatch.setattr(weights, "synchronize", sync)
+    monkeypatch.setattr(Scope, "release", release_state)
+    monkeypatch.setattr(weights, "close", close_weights)
+    report = run(monkeypatch, tmp_path, source, Workload(()), weights, methods=2)
+    first, blocked = report.treatments
+    assert first.workload_complete and not first.teardown_complete
+    assert blocked.status == "skipped" and len(weights.scopes) == 1
+    assert releases == [14] and closes == [20]
+    assert weights.synchronizations == 21 and weights.closed
+    _assert_scopes_closed(weights)
+    method, disposal, scope_close, ledger = first.teardown_attempts
+    assert disposal.stage == "teardown.release" and disposal.outcome == "failed"
+    assert all(a.outcome == "succeeded" for a in (method, scope_close, ledger))
+    error = disposal.error
+    assert error is not None and error.stage == "teardown.release.synchronize"
+    assert first.primary_error == report.primary_error == error
+    assert first.cleanup_errors == (error,) and not disposal.cleanup_errors
+    assert disposal.cost.coverage == first.teardown_cost.coverage == "partial"
+    assert disposal.cost.token_coverage == "unmeasured"
+    final = first.teardown_cost.memory
+    assert final is not None and final.live_states == final.live_state_bytes == 0
+    assert final.attempted_input_tokens == final.input_tokens == 6

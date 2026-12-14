@@ -350,6 +350,14 @@ signed token IDs in memory. Plan 015 still rejects a property on an original
 leaf during artifact projection. Strict typing, Ruff, formatting and all 178
 guarded study cases passed, including 22 new controls.
 
+[Plan 002](002-replay-study.md) requires the study to stop scheduling
+further treatments if synchronization fails. The recorder now identifies
+that failure both before and after an operation. A failed initial
+synchronization blocks the operation. Cleanup still runs, and the report
+keeps the failed attempt and any later ledger observations. Strict typing,
+Ruff, formatting and all 183 guarded study cases passed, including five
+new controls.
+
 ## Findings considered and rejected
 
 - A public serving API, UI and backend registry remain outside the accepted first research scope.

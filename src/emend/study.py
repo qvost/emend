@@ -897,14 +897,24 @@ class _Recorder:
         try:
             if self.check_boundary is not None and not cleanup:
                 self.check_boundary()
-            self._synchronize()
-            before = _memory(self.backend) if self.backend is not None else None
-            self._observe(stage + ".before")
-            if not cleanup:
-                self._limits(before)
         except BaseException as error:
             self._caught(error, stage + ".before")
             errors.extend(_errors(error, stage + ".before"))
+        else:
+            try:
+                self._synchronize()
+            except BaseException as error:
+                self._caught(error, stage + ".synchronize")
+                errors.extend(_errors(error, stage + ".synchronize"))
+            else:
+                try:
+                    before = _memory(self.backend) if self.backend is not None else None
+                    self._observe(stage + ".before")
+                    if not cleanup:
+                        self._limits(before)
+                except BaseException as error:
+                    self._caught(error, stage + ".before")
+                    errors.extend(_errors(error, stage + ".before"))
         if not errors or cleanup:
             try:
                 value = operation()
