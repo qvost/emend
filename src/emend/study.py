@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import importlib.metadata
+import inspect
 import json
 import platform
 import re
@@ -216,14 +217,20 @@ def _errors(error: BaseException, stage: str) -> tuple[_Error, ...]:
 
 
 def _partial_tokens(error: BaseException) -> TokenIds | None:
+    # The backend writes directly to the exception dictionary. A property can
+    # hide that entry from static lookup, even on a group with stale children.
+    attributes: dict[str, object] = vars(BaseException)["__dict__"].__get__(error)
+    if "partial_tokens" in attributes:
+        partial = attributes["partial_tokens"]
+    else:
+        partial = inspect.getattr_static(error, "partial_tokens", None)
+    if type(partial) is tuple and all(type(token) is int for token in partial):
+        return partial
     if isinstance(error, BaseExceptionGroup):
         for child in error.exceptions:
-            partial = _partial_tokens(child)
-            if partial is not None:
-                return partial
-    partial = getattr(error, "partial_tokens", None)
-    if isinstance(partial, tuple) and all(type(token) is int for token in partial):
-        return partial
+            nested = _partial_tokens(child)
+            if nested is not None:
+                return nested
     return None
 
 
@@ -1246,10 +1253,10 @@ class _TreatmentRuntime:
                     output = backend.answer(branch, query)
                 except BaseException as failure:
                     partial = _partial_tokens(failure)
-                    if partial is not None:
-                        _tokens(
-                            partial, self.plan.execution.vocabulary_size, empty=True
-                        )
+                    if partial is not None and all(
+                        0 <= token < self.plan.execution.vocabulary_size
+                        for token in partial
+                    ):
                         tokens = partial[: query.max_new_tokens]
                     raise
                 _tokens(output, self.plan.execution.vocabulary_size)

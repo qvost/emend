@@ -3324,3 +3324,252 @@ def test_borrowed_progress_omitted_and_standalone_ownership(
         _assert_terminal_only(attempted, "interrupted")
     shared.close()
     assert closes == [standalone, shared]
+
+
+def test_partial_tokens_static_depth_first_lookup() -> None:
+    first = Fault()
+    first.__dict__["partial_tokens"] = (-1, 1000, 2**100)
+    nested = ExceptionGroup("nested", [Fault(), first])
+    outer = ExceptionGroup("outer", [Fault(), nested, PartialAnswer()])
+    assert s._partial_tokens(PartialAnswer()) == (91,)
+    assert s._partial_tokens(outer) == (-1, 1000, 2**100)
+    outer.__dict__["partial_tokens"] = (True,)
+    nested.__dict__["partial_tokens"] = (7,)
+    assert s._partial_tokens(outer) == (7,)
+
+
+@pytest.mark.parametrize(
+    ("current", "stale", "expected", "cleanup_fails"),
+    [
+        pytest.param((7,), (9,), (7,), False, id="valid-child"),
+        pytest.param((7,), (-1,), (7,), False, id="invalid-child"),
+        pytest.param((7,), (-1,), (7,), True, id="failed-cleanup"),
+        pytest.param((-1,), (9,), None, False, id="invalid-outer"),
+        pytest.param((7, 8, 1000), (9,), None, False, id="invalid-tail"),
+        pytest.param((7, 8, 9), (9,), (7, 8), False, id="bounded"),
+    ],
+)
+def test_partial_tokens_grouped_feedback(
+    borrowed_run: _BorrowedRun,
+    monkeypatch: pytest.MonkeyPatch,
+    current: tuple[int, ...],
+    stale: tuple[int, ...],
+    expected: tuple[int, ...] | None,
+    cleanup_fails: bool,
+) -> None:
+    interrupt = KeyboardInterrupt()
+    interrupt.__dict__["partial_tokens"] = stale
+    repeated = Fault("accounting")
+    wrapper = Fault()
+    wrapper.__cause__ = ExceptionGroup("cause", [repeated, Fault("other"), repeated])
+    failure = BaseExceptionGroup("feedback", [interrupt, wrapper])
+    failure.__dict__["partial_tokens"] = current
+    faults: dict[str, BaseException] = {"answer": failure}
+    if cleanup_fails:
+        faults.update({"release": Fault("scratch"), "close-fault": Fault("close")})
+    borrowed_run.weights.configurations = (faults,)
+    answer = Scope.answer
+    caught: list[BaseException] = []
+
+    def feedback(scope: Scope, scratch: s._State, query: Query) -> tuple[int, ...]:
+        try:
+            return answer(scope, scratch, query)
+        except BaseExceptionGroup:
+            # One emission and a failed feedback step, independent of the metadata.
+            scope.emitted += 1
+            scope.attempted += 1
+            scope.exact = False
+            raise
+
+    def observe(recorder: s._Recorder, error: BaseException, stage: str) -> None:
+        if stage == "ask.answer":
+            caught.append(error)
+
+    monkeypatch.setattr(Scope, "answer", feedback)
+    monkeypatch.setattr(s._Recorder, "_caught", observe)
+    report = borrowed_run.run(methods=2)
+    assert len(caught) == 1 and caught[0] is failure
+    assert s._partial_tokens(failure) == current
+    snapshot = borrowed_run.snapshot()
+    assert snapshot.evaluated and snapshot.treatments is report.treatments
+    assert borrowed_run.progress.entered == 1 and report.status == "failed"
+    row, blocked = report.treatments
+    assert row.status == "failed" and blocked.status == "skipped"
+    assert row.teardown_complete is not cleanup_fails
+    event, skipped = row.events
+    assert event.outcome == "failed" and skipped.outcome == "skipped"
+    assert not skipped.attempts and skipped.answer is None
+    assert event.error is not None
+    assert event.error is row.primary_error is report.primary_error
+    assert event.error.error_type == "KeyboardInterrupt"
+    assert snapshot.errors == (event.error, *row.cleanup_errors)
+    occurrences = [
+        ("interrupted", "ask.answer"),
+        ("accounting", "ask.answer"),
+        ("other", "ask.answer"),
+        ("accounting", "ask.answer"),
+    ]
+    if cleanup_fails:
+        occurrences.extend(
+            [("scratch", "ask.release-scratch"), ("close", "teardown.scope")]
+        )
+    assert [(e.kind, e.stage) for e in snapshot.errors] == occurrences
+    event_errors = row.cleanup_errors[:-1] if cleanup_fails else row.cleanup_errors
+    assert event.cleanup_errors == event_errors
+    assert event.answer is not None and event.answer.tokens == expected
+    assert event.answer.score is None and report.questions.answered == 0
+    if expected is None:
+        assert event.answer.output_status == event.answer.stop_reason == "unavailable"
+    else:
+        assert event.answer.output_status == "partial"
+        assert event.answer.stop_reason == "decode-failed"
+    (scope,) = borrowed_run.weights.scopes
+    assert scope.calls["answer"] == 1
+    assert scope.calls["release"] == (3 if cleanup_fails else 2)
+    assert event.attempts[-1].stage == "ask.release-scratch"
+    memory = row.teardown_cost.memory
+    assert memory is not None and memory.live_states == 0
+    assert not memory.token_counts_exact
+    assert (
+        memory.attempted_input_tokens,
+        memory.input_tokens,
+        memory.emitted_tokens,
+    ) == (8, 7, 1)
+    assert row.workload_cost.token_coverage == "partial"
+    decode = event.attempts[-2]
+    assert decode.stage == "ask.answer" and decode.outcome == "failed"
+    cost = decode.cost
+    assert cost.attempted_input_tokens == 2 and cost.input_tokens == 1
+    assert cost.emitted_tokens == 1 and cost.token_coverage == "partial"
+
+
+@pytest.mark.parametrize("location", ["outer", "nested"])
+def test_partial_tokens_empty_group_before_emission(
+    borrowed_run: _BorrowedRun, location: str
+) -> None:
+    nested = BaseExceptionGroup("nested", [KeyboardInterrupt(), PartialAnswer()])
+    outer = BaseExceptionGroup("outer", [nested, PartialAnswer()])
+    owner = outer if location == "outer" else nested
+    owner.__dict__["partial_tokens"] = ()
+    borrowed_run.weights.configurations = ({"answer": outer},)
+    row, blocked = borrowed_run.run(methods=2).treatments
+    assert row.status == "failed" and blocked.status == "skipped"
+    answer = row.events[0].answer
+    assert answer is not None and answer.tokens == () and answer.score is None
+    assert answer.output_status == "partial" and answer.stop_reason == "decode-failed"
+    assert row.workload_cost.emitted_tokens == 0
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [None, (-1,), (1000,), (True,), "property"],
+    ids=["absent", "negative", "vocabulary-limit", "boolean", "descriptor"],
+)
+def test_partial_tokens_unavailable_preserves_interrupt(
+    borrowed_run: _BorrowedRun, metadata: object
+) -> None:
+    class Interrupt(KeyboardInterrupt):
+        @property
+        def partial_tokens(self) -> tuple[int, ...]:
+            raise AssertionError("unexpected descriptor access")
+
+    failure = Interrupt() if metadata == "property" else KeyboardInterrupt()
+    if metadata == "property":
+        assert s._partial_tokens(failure) is None
+    if isinstance(metadata, tuple):
+        failure.__dict__["partial_tokens"] = metadata
+    borrowed_run.weights.configurations = ({"answer": failure},)
+    report = borrowed_run.run(methods=2)
+    row, blocked = report.treatments
+    assert row.status == "failed" and row.teardown_complete and not row.cleanup_errors
+    assert blocked.status == "skipped" and borrowed_run.progress.entered == 1
+    assert row.primary_error is not None and row.primary_error.kind == "interrupted"
+    assert row.primary_error.error_type == type(failure).__name__
+    assert borrowed_run.snapshot().errors == (row.primary_error,)
+    answer = row.events[0].answer
+    assert answer is not None and answer.tokens is None and answer.score is None
+    assert answer.output_status == answer.stop_reason == "unavailable"
+    assert report.questions.attempted == 1 and report.questions.skipped == 3
+
+
+@pytest.mark.parametrize("fail_release", [False, True])
+def test_partial_tokens_contained_failure_and_cleanup(
+    borrowed_run: _BorrowedRun, fail_release: bool
+) -> None:
+    failure = PartialAnswer()
+    failure.__dict__["partial_tokens"] = (1000,)
+    faults: dict[str, BaseException] = {"answer": failure}
+    if fail_release:
+        faults["release"] = Fault("scratch")
+    borrowed_run.weights.configurations = (faults,)
+    row, second = borrowed_run.run(methods=2).treatments
+    assert row.status == "failed" and row.teardown_complete
+    assert row.primary_error is not None
+    assert row.primary_error.error_type == "PartialAnswer"
+    answer = row.events[0].answer
+    assert answer is not None and answer.tokens is None and answer.score is None
+    assert row.workload_cost.emitted_tokens == 1
+    if fail_release:
+        assert [e.stage for e in row.cleanup_errors] == ["ask.release-scratch"]
+        assert second.status == "skipped" and borrowed_run.progress.entered == 1
+    else:
+        assert not row.cleanup_errors and second.status == "complete"
+        assert borrowed_run.progress.entered == 2
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["interrupt", "group"])
+@pytest.mark.parametrize(
+    ("current", "expected"),
+    [((7,), (7,)), ((), ()), ((-1,), None)],
+    ids=["current", "empty", "invalid"],
+)
+def test_partial_tokens_written_under_property(
+    borrowed_run: _BorrowedRun,
+    monkeypatch: pytest.MonkeyPatch,
+    grouped: bool,
+    current: tuple[int, ...],
+    expected: tuple[int, ...] | None,
+) -> None:
+    class Interrupt(KeyboardInterrupt):
+        @property
+        def partial_tokens(self) -> tuple[int, ...]:
+            raise AssertionError("unexpected descriptor access")
+
+    class Group(BaseExceptionGroup[BaseException]):
+        @property
+        def partial_tokens(self) -> tuple[int, ...]:
+            raise AssertionError("unexpected descriptor access")
+
+    failure: BaseException
+    if grouped:
+        stale = KeyboardInterrupt()
+        stale.__dict__["partial_tokens"] = (91,)
+        failure = Group("feedback", [stale, Fault("accounting")])
+    else:
+        failure = Interrupt()
+    failure.__dict__["partial_tokens"] = current
+    assert s._partial_tokens(failure) == current
+    original = Scope.answer
+
+    def feedback(scope: Scope, scratch: s._State, query: Query) -> tuple[int, ...]:
+        try:
+            return original(scope, scratch, query)
+        except (Interrupt, Group):
+            if current:
+                scope.emitted += 1
+                scope.attempted += 1
+                scope.exact = False
+            raise
+
+    monkeypatch.setattr(Scope, "answer", feedback)
+    borrowed_run.weights.configurations = ({"answer": failure},)
+    row, blocked = borrowed_run.run(methods=2).treatments
+    assert row.status == "failed" and row.teardown_complete
+    assert blocked.status == "skipped" and borrowed_run.progress.entered == 1
+    assert row.primary_error is not None and row.primary_error.kind == "interrupted"
+    assert [e.kind for e in row.cleanup_errors] == (["accounting"] if grouped else [])
+    answer = row.events[0].answer
+    assert answer is not None and answer.tokens == expected and answer.score is None
+    status = "partial" if expected is not None else "unavailable"
+    assert answer.output_status == status
+    assert row.workload_cost.emitted_tokens == len(current)

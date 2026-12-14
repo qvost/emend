@@ -341,6 +341,15 @@ unchanged. Strict typing, Ruff, formatting and all 156 guarded study cases
 passed, including 23 new controls. The Plan 023 parent still needs to use
 this evidence. The record is in memory only.
 
+When decoding fails, the study now checks the partial answer on the escaping
+exception before looking at its children. An empty tuple counts as a current
+answer. If any token falls outside the vocabulary, the study marks the output
+unavailable and retains the original failure. A property cannot hide a tuple
+that the backend wrote directly to the exception. The CPU recorder keeps
+signed token IDs in memory. Plan 015 still rejects a property on an original
+leaf during artifact projection. Strict typing, Ruff, formatting and all 178
+guarded study cases passed, including 22 new controls.
+
 ## Findings considered and rejected
 
 - A public serving API, UI and backend registry remain outside the accepted first research scope.
