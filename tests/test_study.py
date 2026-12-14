@@ -3744,3 +3744,134 @@ def test_failed_pre_release_sync_still_releases_before_standalone_close(
     final = first.teardown_cost.memory
     assert final is not None and final.live_states == final.live_state_bytes == 0
     assert final.attempted_input_tokens == final.input_tokens == 6
+
+
+def _assert_missing_baseline(cost: s.RuntimeCost) -> None:
+    assert cost.wall_ns is not None and cost.cpu_ns is not None
+    assert cost.memory is not None and cost.memory_reason is None
+    assert cost.token_coverage == "unmeasured"
+    assert cost.token_reason == "initial token counters unavailable"
+    assert cost.attempted_input_tokens is cost.input_tokens is None
+    assert cost.emitted_tokens is None
+
+
+def test_cost_teardown_baseline_ledger_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: SealedSource
+) -> None:
+    # Scope finish, workload start, replay and validation pairs, then workload end.
+    weights = Weights(source, ({"ledger:8": Fault("baseline")},))
+    report = run(monkeypatch, tmp_path, source, _EMPTY_WORKLOAD, weights, methods=2)
+    row, blocked = report.treatments
+    error = row.primary_error
+    assert error is not None and error == report.primary_error
+    assert (error.kind, error.stage) == ("baseline", "teardown.accounting")
+    assert row.cleanup_errors == (error,) and blocked.status == "skipped"
+    assert row.workload_complete and not row.teardown_complete
+    assert all(a.outcome == "succeeded" for a in row.teardown_attempts)
+    cost = row.teardown_cost
+    _assert_missing_baseline(cost)
+    assert cost.coverage == "complete" and cost.reason is None
+    final = cost.memory
+    assert final is not None and final.token_counts_exact and final.live_states == 0
+    assert final.attempted_input_tokens == final.input_tokens == 6
+    assert final.emitted_tokens == 0
+    total = row.workload_plus_teardown
+    assert total.token_coverage == "partial" and total.input_tokens is None
+    assert total.token_reason == "one component token count is incomplete"
+
+
+@pytest.mark.parametrize("fault", ["pre-sync", "boundary"])
+def test_cost_skipped_replay_baseline(borrowed_run: _BorrowedRun, fault: str) -> None:
+    weights = borrowed_run.weights
+    if fault == "pre-sync":
+        weights.sync_fail_at = 5
+    boundaries = 0
+
+    def boundary() -> None:
+        nonlocal boundaries
+        boundaries += 1
+        if fault == "boundary" and boundaries == 5:
+            raise Fault("boundary")
+
+    (row,) = borrowed_run.run(check_boundary=boundary).treatments
+    replay = row.setup_attempts[-1]
+    assert replay.stage == "setup.replay" and replay.outcome == "failed"
+    error = replay.error
+    assert error is not None and borrowed_run.snapshot().errors == (error,)
+    if fault == "pre-sync":
+        assert error.stage == "setup.replay.synchronize"
+        assert error.kind == "synchronization" and weights.synchronizations == 12
+    else:
+        assert error.stage == "setup.replay.before"
+        assert error.kind == "boundary" and weights.synchronizations == 11
+    assert not weights.scopes[0].calls["replay"] and row.teardown_complete
+    assert replay.cost.coverage == "partial"
+    _assert_missing_baseline(replay.cost)
+
+
+def test_cost_scope_acquired_during_setup(borrowed_run: _BorrowedRun) -> None:
+    report = borrowed_run.run()
+    assert report.status == "complete" and not borrowed_run.snapshot().errors
+    method, scope, replay, _ = report.treatments[0].setup_attempts
+    assert method.stage == "setup.method" and method.cost.memory is None
+    assert method.cost.memory_reason == "no allocation scope"
+    assert method.cost.token_reason == "no allocation scope"
+    assert method.cost.token_coverage == "unmeasured"
+    assert scope.stage == "setup.scope" and scope.outcome == "succeeded"
+    assert scope.error is None and scope.cost.coverage == "complete"
+    _assert_missing_baseline(scope.cost)
+    cost = replay.cost
+    assert cost.token_coverage == "complete" and cost.token_reason is None
+    assert cost.attempted_input_tokens == cost.input_tokens == 6
+    assert cost.emitted_tokens == 0
+
+
+def test_cost_inexact_token_counters(borrowed_run: _BorrowedRun) -> None:
+    borrowed_run.weights.configurations = ({"answer": PartialAnswer()},)
+    (row,) = borrowed_run.run().treatments
+    reason = "backend completion is unknown; counters are lower bounds"
+    for cost in (row.workload_cost, row.teardown_cost):
+        assert cost.memory is not None and not cost.memory.token_counts_exact
+        assert cost.token_coverage == "partial"
+        assert cost.token_reason == reason
+    assert row.workload_cost.attempted_input_tokens == 8
+    assert row.workload_cost.input_tokens == 7 and row.workload_cost.emitted_tokens == 1
+    assert row.teardown_cost.input_tokens == row.teardown_cost.emitted_tokens == 0
+
+
+def test_cost_failed_final_ledger(borrowed_run: _BorrowedRun) -> None:
+    borrowed_run.weights.configurations = ({"answer-ledger": Fault()},)
+    (row,) = borrowed_run.run().treatments
+    attempt = row.events[0].attempts[-2]
+    assert attempt.error is not None and attempt.error.stage == "ask.answer.accounting"
+    cost = attempt.cost
+    assert cost.memory is None and cost.coverage == "partial"
+    assert cost.memory_reason == "measurement failed; live allocation safety is unknown"
+    assert cost.token_coverage == "unmeasured"
+    assert cost.token_reason == "no allocation scope"
+
+
+@pytest.mark.parametrize("failure", ["start", "finish"])
+def test_cost_clock_failure(
+    source: SealedSource, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    def broken_clock() -> int:
+        raise Fault("clock")
+
+    weights = Weights(source)
+    scope = weights.scope()
+    mark = s._begin(scope) if failure == "finish" else None
+    monkeypatch.setattr(time, "perf_counter_ns", broken_clock)
+    if mark is None:
+        mark, errors = s._safe_begin(scope, "workload")
+        assert mark is None and len(errors) == 1
+    cost, errors = s._safe_finish(mark, "workload", scope)
+    assert len(errors) == (0 if failure == "start" else 2)
+    assert cost.coverage == "unmeasured"
+    assert cost.reason == f"measurement {failure} failed"
+    assert cost.wall_ns is cost.cpu_ns is None
+    assert cost.memory is None
+    assert cost.token_coverage == "unmeasured"
+    assert cost.token_reason == "no allocation scope"
+    scope.close()
+    weights.close()

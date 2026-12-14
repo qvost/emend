@@ -358,6 +358,13 @@ keeps the failed attempt and any later ledger observations. Strict typing,
 Ruff, formatting and all 183 guarded study cases passed, including five
 new controls.
 
+A study can record final memory without an initial token count. This happens
+when an operation opens its own scope or when the initial measurement fails
+or is skipped. The study now reports that the initial token counters were
+unavailable and leaves the token deltas unmeasured. Earlier reports remain
+readable. Strict typing, Ruff, formatting and all 191 guarded study cases
+passed, including eight new controls.
+
 ## Findings considered and rejected
 
 - A public serving API, UI and backend registry remain outside the accepted first research scope.

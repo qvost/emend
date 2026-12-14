@@ -773,6 +773,8 @@ def _finish(
         if exact
         else "backend completion is unknown; counters are lower bounds"
         if counts
+        else "initial token counters unavailable"
+        if after is not None
         else "no allocation scope",
         host_process_hwm_bytes=_host_hwm(),
     )
