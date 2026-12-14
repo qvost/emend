@@ -49,6 +49,15 @@ All reached the 128-token generation bound. These are partial descriptive
 observations. They do not constitute a valid quality-only negative or establish
 model task inability. Evaluation has no decision file and no task result.
 
+The 38 completed canonical pairs include 10 questions on unedited text
+across five contexts and 28 after deletion. All 10 baseline answers were
+wrong, so these results cannot attribute the misses to deletion. In 16
+scheduled pairs, deletion changed the expected answer. The model missed
+all 13 it answered. Even if it had answered the remaining three correctly,
+it could have scored at most 3 of 16 against the required 12 of 16. This
+calculation uses the retained scores and leaves the incomplete run's
+resource failure unchanged.
+
 The calibration decision includes incomplete coverage and non-quality
 violations. Aggregate integrity messages mention order or repeat outputs and
 union revisions because required comparisons include skipped scopes. All 48

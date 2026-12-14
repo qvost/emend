@@ -79,8 +79,22 @@ Ten completed long graph replays took 8.772974988 through 8.801973939 seconds,
 with a median of 8.7853966625 seconds. Eight graph answers consumed 130 inputs
 and emitted 128 tokens each. Their times were 1.083401686 through 1.220229439
 seconds, with a median of 1.1132967585 seconds. Cold load took 6.340671593
-seconds. The graph scope's preparation took 0.316480668 seconds inside its
-first timed operation. Every completed and failed timed side remains retained.
+seconds. Graph preparation took 0.316480668 seconds during the
+three-input replay. The preceding one-input replay required no preparation.
+The report retains every completed and failed timed operation.
+
+The plan scaled replay times linearly from a 65-input pilot. For the nine
+completed 1,673-input eager replays, it projected 299.097 seconds. They took
+381.679 seconds. The 82.582-second overrun exceeded the 49.731-second margin
+for all model work. The ten long graph replays took 87.870 seconds against
+92.914 projected.
+
+The other 58 completed operations, including those graph replays, took
+184.108 seconds. Holding those times fixed and substituting the fastest
+completed long eager replay for all ten scheduled long eager replays gives
+590.026 seconds before lifecycle checks, mutation checks and overhead outside
+the timed operations. This calculation tests the pilot assumption. It sets
+no lower bound on a future run.
 
 These synchronized wrapper intervals include nested controls. They come from
 two synthetic streams in one incomplete verification run. The eager reference
