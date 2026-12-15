@@ -1468,6 +1468,7 @@ def _run_treatment(
     )
     runtime.recorder.token_offset = token_offset
     events: list[_EventResult] = []
+    row: _EventResult | None = None
     primary: _Error | None = None
     cleanup: tuple[_Error, ...] = ()
     setup_ok = False
@@ -1491,23 +1492,33 @@ def _run_treatment(
                 else runtime.answer(event.revision, event.query, i)
             )
             events.append(row)
-            if row.error:
-                primary, cleanup = row.error, row.cleanup_errors
+            if row.error is not None:
+                primary = row.error
+                cleanup = row.cleanup_errors
                 break
+            row = None
         workload_complete = primary is None
     except _StepFailed as failed:
         primary, cleanup = failed.error, failed.cleanup_errors
     except BaseException as failed:
         runtime.recorder._caught(failed, "treatment")
         errors = _errors(failed, "treatment")
-        primary, cleanup = errors[0], errors[1:]
+        # A returned row may still be awaiting append or either error assignment.
+        if row is not None and row.index == len(events):
+            events.append(row)
+        if row is not None and row.error is not None:
+            primary = row.error
+            cleanup = row.cleanup_errors + errors
+        else:
+            primary, cleanup = errors[0], errors[1:]
     finally:
         actual = runtime.revision.id if runtime.revision else None
-        reason = (
-            f"blocked by event {len(events) - 1}"
-            if setup_ok
-            else "blocked by setup failure"
-        )
+        if not setup_ok:
+            reason = "blocked by setup failure"
+        elif row is not None and row.error is not None:
+            reason = f"blocked by event {row.index}"
+        else:
+            reason = "blocked by treatment failure"
         events.extend(_skip_events(workload, actual, reason, len(events)))
         backend = runtime._backend
         if runtime.workload_mark is not None:

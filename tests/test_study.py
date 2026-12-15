@@ -3875,3 +3875,273 @@ def test_cost_clock_failure(
     assert cost.token_reason == "no allocation scope"
     scope.close()
     weights.close()
+
+
+_EVENT_BOUNDARIES = [
+    pytest.param("events.append(row)", id="before-append"),
+    pytest.param("if row.error is not None:", id="after-append"),
+    pytest.param("primary = row.error", id="before-primary"),
+    pytest.param("cleanup = row.cleanup_errors", id="before-cleanup"),
+    pytest.param("break", id="after-promotion"),
+]
+
+
+def _interrupt_event(
+    child: _BorrowedRun,
+    monkeypatch: pytest.MonkeyPatch,
+    statement: str,
+    *,
+    methods: int = 1,
+) -> s.StudyReport:
+    from inspect import getsourcelines
+    from types import FrameType
+
+    lines, start = getsourcelines(s._run_treatment)
+    target = start + [line.strip() for line in lines].index(statement)
+    interrupt = KeyboardInterrupt()
+    received: list[s._EventResult] = []
+    caught: list[BaseException] = []
+
+    def capture(recorder: s._Recorder, error: BaseException, stage: str) -> None:
+        if stage == "treatment":
+            caught.append(error)
+
+    class Trace:
+        def __call__(self, frame: FrameType, event: str, arg: object) -> Trace | None:
+            if frame.f_code is not s._run_treatment.__code__:
+                return None
+            if event == "line" and frame.f_lineno == target and not received:
+                row = frame.f_locals["row"]
+                if isinstance(row, s._EventResult) and row.index == 1:
+                    received.append(row)
+                    raise interrupt
+            return self
+
+    monkeypatch.setattr(s._Recorder, "_caught", capture)
+    previous = sys.gettrace()
+    try:
+        sys.settrace(Trace())
+        report = child.run(methods=methods)
+    finally:
+        sys.settrace(previous)
+    assert caught == [interrupt]
+    (original,) = received
+    treatment = report.treatments[0]
+    first, second, skipped = treatment.events
+    assert (first.index, second.index, skipped.index) == (0, 1, 2)
+    answer = original.answer
+    if answer is not None and answer.output_status == "complete":
+        answer = replace(answer, score=False, unscorable_reason=None)
+    assert second == replace(original, answer=answer)
+    assert skipped.outcome == "skipped" and not skipped.attempts
+    assert skipped.answer is None and not skipped.adopted
+    assert skipped.accepted_before == skipped.accepted_after == treatment.final_revision
+    assert treatment.status == "failed" and not treatment.workload_complete
+    assert treatment.workload_cost.coverage == "partial"
+    assert child.progress.entered == len(child.weights.scopes) == 1
+    snapshot = child.snapshot()
+    assert snapshot.evaluated and snapshot.treatments is report.treatments
+    assert snapshot.primary_error is report.primary_error is treatment.primary_error
+    assert snapshot.cleanup_errors == report.cleanup_errors == ()
+    assert snapshot.errors == (treatment.primary_error, *treatment.cleanup_errors)
+    if original.error is None:
+        assert skipped.skip_reason == "blocked by treatment failure"
+        assert snapshot.errors == s._errors(interrupt, "treatment")
+    else:
+        assert skipped.skip_reason == "blocked by event 1"
+        assert treatment.primary_error is original.error
+        assert treatment.cleanup_errors[: len(original.cleanup_errors) + 1] == (
+            *original.cleanup_errors,
+            *s._errors(interrupt, "treatment"),
+        )
+    return report
+
+
+@pytest.mark.parametrize("statement", _EVENT_BOUNDARIES)
+def test_received_partial_ask(
+    borrowed_run: _BorrowedRun, monkeypatch: pytest.MonkeyPatch, statement: str
+) -> None:
+    child = borrowed_run
+    child.workload = Workload((*child.workload.events, child.workload.events[0]))
+    child.weights.configurations = ({"answer:2": PartialAnswer()},)
+    report = _interrupt_event(child, monkeypatch, statement)
+    (treatment,) = report.treatments
+    first, second, _ = treatment.events
+    assert first.answer is not None and first.answer.tokens == (6, 2)
+    assert first.answer.score is False and first.outcome == "answered"
+    assert second.answer is not None and second.answer.tokens == (91,)
+    assert second.answer.output_status == "partial" and second.answer.score is None
+    assert second.outcome == "failed" and second.error is not None
+    assert second.error.error_type == "PartialAnswer" and not second.cleanup_errors
+    assert len(treatment.cleanup_errors) == 1 and treatment.teardown_complete
+    assert treatment.final_revision == child.source.base.id
+    assert [a.ordinal for a in first.attempts] == list(range(5, 10))
+    assert [a.ordinal for a in second.attempts] == list(range(10, 15))
+    assert second.attempts[-2].error is second.error
+    release = second.attempts[-1]
+    assert release.stage == "ask.release-scratch" and release.outcome == "succeeded"
+    assert treatment.teardown_attempts[0].ordinal == 15
+    cost = treatment.workload_cost
+    assert cost.token_coverage == "partial"
+    assert (
+        cost.attempted_input_tokens,
+        cost.input_tokens,
+        cost.emitted_tokens,
+    ) == (10, 9, 3)
+    assert report.questions == s._QuestionCounts(3, 2, 1, 1, 1, 0, 0, 0.0, 0.0, None)
+
+
+@pytest.mark.parametrize("statement", _EVENT_BOUNDARIES[:2])
+def test_received_successful_ask(
+    borrowed_run: _BorrowedRun, monkeypatch: pytest.MonkeyPatch, statement: str
+) -> None:
+    child = borrowed_run
+    child.workload = Workload((*child.workload.events, child.workload.events[0]))
+    report = _interrupt_event(child, monkeypatch, statement, methods=2)
+    treatment, blocked = report.treatments
+    assert blocked.status == "skipped" and treatment.teardown_complete
+    assert treatment.primary_error is not None and not treatment.cleanup_errors
+    first, second, _ = treatment.events
+    assert first.outcome == second.outcome == "answered" and second.error is None
+    assert second.answer is not None and second.answer.tokens == (7, 2)
+    assert second.answer.score is False and child.weights.scopes[0].calls["answer"] == 2
+    assert report.questions == s._QuestionCounts(6, 2, 2, 0, 4, 0, 0, 0.0, 0.0, None)
+
+
+@pytest.mark.parametrize("statement", _EVENT_BOUNDARIES)
+def test_received_adopted_delete(
+    borrowed_run: _BorrowedRun,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    statement: str,
+) -> None:
+    child = borrowed_run
+    a, c = edits(child.source)
+    target = c.request.target
+    child.workload = Workload((a, c, Ask(target, Query("q", (3,), 2))))
+    child.plan = plan_for(tmp_path, child.source, child.workload)
+    child.weights.configurations = ({"release:1": Fault("superseded")},)
+    report = _interrupt_event(child, monkeypatch, statement, methods=2)
+    treatment, blocked = report.treatments
+    assert blocked.status == "skipped" and treatment.teardown_complete
+    first, second, _ = treatment.events
+    assert first.outcome == "accepted" and second.outcome == "failed"
+    assert second.adopted and second.accepted_before == a.request.target.id
+    assert second.accepted_after == treatment.final_revision == target.id
+    assert [a.ordinal for a in second.attempts] == list(range(11, 18))
+    assert second.error is not None and second.error is second.attempts[-1].error
+    assert second.error.stage == "delete.release-superseded"
+    assert len(treatment.cleanup_errors) == 1 and not second.cleanup_errors
+    assert treatment.teardown_attempts[0].ordinal == 18
+    assert child.weights.scopes[0].calls["release"] == 4
+    cost = treatment.workload_cost
+    assert cost.attempted_input_tokens == cost.input_tokens == 12
+
+
+@pytest.mark.parametrize("statement", _EVENT_BOUNDARIES[3:])
+def test_received_ask_cleanup_order(
+    borrowed_run: _BorrowedRun, monkeypatch: pytest.MonkeyPatch, statement: str
+) -> None:
+    child = borrowed_run
+    child.workload = Workload((*child.workload.events, child.workload.events[0]))
+    repeated = Fault("repeat")
+    scratch = ExceptionGroup("release", [Fault("scratch"), repeated, repeated])
+    faults: dict[str, BaseException] = {
+        "release:2": scratch,
+        "close-fault": Fault("close"),
+    }
+    child.weights.configurations = (faults,)
+    begin, finish = s._safe_begin, s._finish
+
+    def fail_start(
+        backend: s._StateBackend | None, stage: str
+    ) -> tuple[s._Mark | None, tuple[s._Error, ...]]:
+        if stage == "teardown":
+            child.weights.scopes[0].faults["ledger"] = Fault("start")
+        return begin(backend, stage)
+
+    def fail_finish(
+        mark: s._Mark,
+        window: str,
+        backend: s._StateBackend | None = None,
+        *,
+        partial: bool = False,
+    ) -> s.RuntimeCost:
+        if window in ("workload", "teardown") and backend is not None:
+            raise Fault(window)
+        return finish(mark, window, backend, partial=partial)
+
+    monkeypatch.setattr(s, "_safe_begin", fail_start)
+    monkeypatch.setattr(s, "_finish", fail_finish)
+    report = _interrupt_event(child, monkeypatch, statement)
+    (treatment,) = report.treatments
+    second = treatment.events[1]
+    assert second.outcome == "failed" and not treatment.teardown_complete
+    assert second.answer is not None and second.answer.tokens == (7, 2)
+    assert second.answer.output_status == "complete" and second.answer.score is False
+    assert report.questions == s._QuestionCounts(3, 2, 2, 1, 1, 0, 0, 0.0, 0.0, None)
+    assert len(second.cleanup_errors) == 2
+    assert [(e.kind, e.stage) for e in child.snapshot().errors] == [
+        ("scratch", "ask.release-scratch"),
+        ("repeat", "ask.release-scratch"),
+        ("repeat", "ask.release-scratch"),
+        ("interrupted", "treatment"),
+        ("workload", "workload.accounting"),
+        ("start", "teardown.accounting"),
+        ("close", "teardown.scope"),
+        ("teardown", "teardown.accounting"),
+    ]
+
+
+@pytest.mark.parametrize("failure", ["setup", "first", "later", "discarded"])
+def test_no_event_receipt(
+    source: SealedSource, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from emend import DeletionRequest
+
+    a, c = edits(source)
+    workload = Workload((a, c, Ask(c.request.target, Query("q", (3,), 2))))
+    weights = Weights(source)
+    delete = s._TreatmentRuntime.delete
+    interrupt = KeyboardInterrupt()
+    if failure == "setup":
+        weights.configurations = ({"replay:1": Fault("setup")},)
+
+    def stop(
+        runtime: s._TreatmentRuntime, request: DeletionRequest, index: int = 0
+    ) -> s._EventResult:
+        if index == 0 and failure != "first":
+            return delete(runtime, request, index)
+        if failure == "discarded":
+            delete(runtime, request, index)
+        raise interrupt
+
+    monkeypatch.setattr(s._TreatmentRuntime, "delete", stop)
+    report = run(monkeypatch, tmp_path, source, workload, weights)
+    (treatment,) = report.treatments
+    assert weights.closed and treatment.teardown_complete
+    assert not treatment.workload_complete and not treatment.cleanup_errors
+    _assert_scopes_closed(weights)
+    assert treatment.primary_error is report.primary_error
+    assert treatment.primary_error is not None
+    first, second, last = treatment.events
+    skipped = treatment.events
+    if failure == "setup":
+        assert treatment.primary_error.stage == "setup.replay"
+        assert treatment.final_revision is None and treatment.setup_status == "failed"
+        reason = "blocked by setup failure"
+    else:
+        assert treatment.primary_error == s._errors(interrupt, "treatment")[0]
+        reason = "blocked by treatment failure"
+        if failure == "first":
+            assert treatment.final_revision == source.base.id
+        else:
+            assert first.outcome == "accepted" and first.adopted
+            assert first.accepted_after == a.request.target.id
+            expected = c if failure == "discarded" else a
+            assert treatment.final_revision == expected.request.target.id
+            skipped = (second, last)
+    for event in skipped:
+        assert event.outcome == "skipped" and event.skip_reason == reason
+        assert event.accepted_before == event.accepted_after == treatment.final_revision
+        assert not event.adopted and not event.attempts and event.answer is None

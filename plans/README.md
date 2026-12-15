@@ -365,6 +365,13 @@ unavailable and leaves the token deltas unmeasured. Earlier reports remain
 readable. Strict typing, Ruff, formatting and all 191 guarded study cases
 passed, including eight new controls.
 
+The study now keeps each Ask or Delete result once if an interruption
+occurs while the treatment records it. When the event failed, its error
+and cleanup errors precede the interruption in the failure record. If the
+call never returns a result to the treatment, the event stays skipped even
+if the runtime adopted a deletion. Strict typing, Ruff, formatting and all
+209 guarded study cases passed, including 18 new controls.
+
 ## Findings considered and rejected
 
 - A public serving API, UI and backend registry remain outside the accepted first research scope.
